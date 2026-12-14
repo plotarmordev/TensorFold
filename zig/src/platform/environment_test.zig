@@ -3,20 +3,22 @@ const std = @import("std");
 const e = @import("environment.zig");
 const t = std.testing;
 const a = t.allocator;
-const all: e.Flags = .{ .cuda = true, .metal = true, .xpu = true, .slide = true, .hooks = true, .dsv41 = true, .gemma4 = true, .drama3 = true, .glm = true, .flashnext = true, .nemotron = true, .minimax_m3 = true, .chat = true, .hub = true };
+const all: e.Flags = .{ .cuda = true, .hip = true, .metal = true, .xpu = true, .cpu = true, .slide = true, .hooks = true, .dsv41 = true, .gemma4 = true, .drama3 = true, .glm = true, .flashnext = true, .nemotron = true, .minimax_m3 = true, .chat = true, .hub = true, .model_switch = true, .stage = true };
 const Env = struct {
     name: []const u8,
     raw: ?[]const u8,
     pub fn get(v: Env, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, v.name)) return v.raw;
         if (std.mem.eql(u8, name, "TF_CUDA_CARVEOUT")) return "1";
+        // the daemon's rows are read only while the daemon is the source
+        if (std.mem.eql(u8, name, "TF_CUDA_CARVEOUT_SOURCE") and std.mem.startsWith(u8, v.name, "TF_CUDA_CARVEOUT_")) return "daemon";
         return null;
     }
 };
-
 test "environment: every strict reader refuses bad text before opening a model, naming value and accepted forms" {
     for (e.rules) |r| {
         try t.expectEqual(@as(?u64, null), try e.parse(r.name, null));
+        if (r.word_fallback != null) continue;
         const bad: []const []const u8 = if (r.kind == .path) &.{ "key\nfile", "key\x1b[2Kfile", "\x7f" } else if (r.kind == .names) &.{ "a,b,c", ",", "1\nwrong" } else if (e.isReal(r.kind)) &.{ "typo", "nan", "-inf", "1\nwrong" } else &.{ "typo", "-1", "18446744073709551616", "1\nwrong" };
         for (bad) |raw| {
             try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
@@ -34,254 +36,66 @@ test "environment: every strict reader refuses bad text before opening a model, 
     }
 }
 
-const Case = struct { name: []const u8, raw: []const u8, n: u64 };
-const valid = [_]Case{
-    .{ .name = "TF_QWEN_KV_HOST_GIB", .raw = "8", .n = 8 },
-    .{ .name = "TF_CACHE_EVICT", .raw = "main", .n = 0 },
-    .{ .name = "TF_CACHE_EVICT", .raw = "decayed_resume", .n = 1 },
-    .{ .name = "TF_FLASHNEXT_BATCH_DRAWS", .raw = "0", .n = 0 },
-    .{ .name = "TF_FLASHNEXT_BATCH_DRAWS", .raw = "1", .n = 1 },
-    .{ .name = "TENSORFOLD_KOLIBRI_GRAPHS", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_KOLIBRI_GRAPHS", .raw = "1", .n = 1 },
-    .{ .name = "TF_CUDA_POOL_AFTER_WARMUP", .raw = "0", .n = 0 },
-    .{ .name = "TF_CUDA_POOL_AFTER_WARMUP", .raw = "1", .n = 1 },
-    .{ .name = "TF_Q27_KV_GROW", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q27_KV_GROW", .raw = "4096", .n = 4096 },
-    .{ .name = "TF_QWEN_KV_SNAPSHOT_GPU", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN_KV_SNAPSHOT_GPU", .raw = "1", .n = 1 },
-    .{ .name = "TF_LFM3_METAL_WARM_TURNS", .raw = "0", .n = 0 },
-    .{ .name = "TF_LFM3_METAL_WARM_TURNS", .raw = "1", .n = 1 },
-    .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .raw = "0", .n = 0 },
-    .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .raw = "1", .n = 1 },
-    .{ .name = "TENSORFOLD_VIDEO_TOKENS", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_VIDEO_TOKENS", .raw = "18446744073709551615", .n = std.math.maxInt(u64) },
-    .{ .name = "TENSORFOLD_MAX_PDF_PAGES", .raw = "4294967295", .n = std.math.maxInt(u32) },
-    .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .raw = "\t100 ", .n = 100 },
-    .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_PREFIX_WAIT_MS", .raw = "\t4294967295 ", .n = std.math.maxInt(u32) },
-    .{ .name = "TENSORFOLD_PRIORITY_AGE_MS", .raw = " 30000\t", .n = 30000 },
-    .{ .name = "TENSORFOLD_PULL_CONNECT_SECONDS", .raw = " 30\t", .n = 30 },
-    .{ .name = "TENSORFOLD_PULL_STALL_SECONDS", .raw = "4294967295", .n = std.math.maxInt(u32) },
-    .{ .name = "TENSORFOLD_RESTORE_PREFETCH", .raw = " 0\t", .n = 0 },
-    .{ .name = "TENSORFOLD_RESTORE_PREFETCH", .raw = "65537", .n = 65537 },
-    .{ .name = "TENSORFOLD_RESTORE_PREFETCH_GIB", .raw = "16777217", .n = 16777217 },
-    .{ .name = "TENSORFOLD_RESTORE_PREFETCH_MS", .raw = "1099511627777", .n = 1099511627777 },
-    .{ .name = "TENSORFOLD_TOOL_ID_KEY_FILE", .raw = "/etc/tensorfold/tool id.key", .n = 0 },
-    .{ .name = "TF_STARTUP_RECEIPT", .raw = "0", .n = 0 },
-    .{ .name = "TF_STARTUP_RECEIPT", .raw = "1", .n = 1 },
-    .{ .name = "TF_SHARED_PRICE_LOG", .raw = "0", .n = 0 },
-    .{ .name = "TF_SHARED_PRICE_LOG", .raw = "1", .n = 1 },
-    .{ .name = "TENSORFOLD_DEVICE_CHECK", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_DEVICE_CHECK", .raw = "1", .n = 1 },
-    .{ .name = "TF_CUDA_DEVICE", .raw = " 3 ", .n = 3 },
-    .{ .name = "TF_CUDA_DEVICE", .raw = "4294967295", .n = std.math.maxInt(u32) },
-    .{ .name = "TF_CUDA_SEGMENTS", .raw = " 1 ", .n = 1 },
-    .{ .name = "TF_CUDA_SEGMENTS", .raw = "4", .n = 4 },
-    .{ .name = "TF_CUDA_CARVEOUT", .raw = "0", .n = 0 },
-    .{ .name = "TF_CUDA_CARVEOUT", .raw = "1", .n = 1 },
-    .{ .name = "TF_CUDA_CARVEOUT_MIB", .raw = "1792", .n = 1792 },
-    .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .raw = "1", .n = 1 },
-    .{ .name = "TF_MTP_DRAFTS", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN_KEEP_LATE", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN_KEEP_LATE", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN_PDL", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN_PDL", .raw = "1", .n = 1 },
-    .{ .name = "TF_Q35_GROUP_PROJ", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q35_GROUP_PROJ", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN_KV_PAGE_TEST", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN_KV_PAGE_TEST", .raw = "2147483647", .n = 2147483647 },
-    .{ .name = "TF_COST_KEY_TRACE", .raw = "0", .n = 0 },
-    .{ .name = "TF_COST_KEY_TRACE", .raw = "1", .n = 1 },
-    .{ .name = "TF_TIMING", .raw = "0", .n = 0 },
-    .{ .name = "TF_TIMING", .raw = "1", .n = 1 },
-    .{ .name = "TF_NO_TREES", .raw = "0", .n = 0 },
-    .{ .name = "TF_NO_TREES", .raw = "1", .n = 1 },
-    .{ .name = "TF_DFLASH_QL_SPAN", .raw = "0", .n = 0 },
-    .{ .name = "TF_DFLASH_QL_SPAN", .raw = "1", .n = 1 },
-    .{ .name = "TF_DFLASH_GRAPH", .raw = "0", .n = 0 },
-    .{ .name = "TF_DFLASH_GRAPH", .raw = "1", .n = 1 },
-    .{ .name = "TF_MTP_TREES", .raw = "0", .n = 0 },
-    .{ .name = "TF_MTP_TREES", .raw = "1", .n = 1 },
-    .{ .name = "TF_MTP_BATCH", .raw = "0", .n = 0 },
-    .{ .name = "TF_MTP_BATCH", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN_POOL_LOG", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN_POOL_LOG", .raw = "1", .n = 1 },
-    .{ .name = "TF_Q27_GEMM", .raw = "narrow", .n = 0 },
-    .{ .name = "TF_Q27_TAIL", .raw = "off", .n = 0 },
-    .{ .name = "TF_Q27_POCKET_OFF", .raw = "all", .n = 0 },
-    .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .raw = "1", .n = 4607182418800017408 },
-    .{ .name = "TENSORFOLD_HIP_MEMORY_LIMIT_GB", .raw = "2", .n = 4611686018427387904 },
-
-    .{ .name = "TF_MTP_DRAFTS", .raw = "4294967295", .n = std.math.maxInt(u32) },
-    .{ .name = "TF_DSPINE_WINDOW", .raw = "16", .n = 16 },
-    .{ .name = "TF_DSPINE_WINDOW", .raw = "4096", .n = 4096 },
-    .{ .name = "TF_DRAFT_NODES", .raw = "0", .n = 0 },
-    .{ .name = "TF_DRAFT_NODES", .raw = "64", .n = 64 },
-    .{ .name = "TF_QMMF_HALF_BELOW", .raw = "0", .n = 0 },
-    .{ .name = "TF_QMMF_HALF_BN", .raw = "0", .n = 0 },
-    .{ .name = "TF_QMMF_HALF_BN", .raw = "1", .n = 1 },
-    .{ .name = "TF_HY4_MEM_FLOOR_GIB", .raw = "10", .n = 10 },
-    .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "1", .n = 1 },
-    .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
-    .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },
-    .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .raw = "1", .n = 1 },
-    .{ .name = "TENSORFOLD_LFM2_KV_PAGES", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_LFM2_KV_PAGES", .raw = "1", .n = 1 },
-    .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .raw = "0", .n = 0 },
-    .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .raw = "1", .n = 1 },
-    .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
-    .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
-    .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
-    .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
-    .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
-    .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
-    .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
-    .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },
-    .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "1", .n = 1 },
-    .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
-    .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
-    .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
-    .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
-    .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "0", .n = 0 },
-    .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "32", .n = 32 },
-    .{ .name = "TF_FN_GX_GATEUP_MB2", .raw = "0", .n = 0 },
-    .{ .name = "TF_FN_GX_GATEUP_MB2", .raw = "1", .n = 1 },
-    .{ .name = "TF_FN_GX_SHARED", .raw = "0", .n = 0 },
-    .{ .name = "TF_FN_GX_SHARED", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN35_CHUNK_SOLO", .raw = "8192", .n = 8192 },
-    .{ .name = "TF_QWEN35_CHUNK_SOLO", .raw = "6144", .n = 6144 },
-    .{ .name = "TF_FLASHNEXT_WINDOW_CHECK", .raw = "0", .n = 0 },
-    .{ .name = "TF_FLASHNEXT_WINDOW_CHECK", .raw = "1", .n = 1 },
-    .{ .name = "TF_GEMMA4_CHUNK_SOLO", .raw = "2048", .n = 2048 },
-    .{ .name = "TF_GEMMA4_ARGMAX_GRAPH", .raw = "0", .n = 0 },
-    .{ .name = "TF_GEMMA4_ARGMAX_GRAPH", .raw = "1", .n = 1 },
-    .{ .name = "TF_GEMMA4_CHUNK_SOLO", .raw = "0", .n = 0 },
-    .{ .name = "TF_GEMMA4_CHUNK_SOLO", .raw = "1000", .n = 1000 },
-    .{ .name = "TF_GEMMA4_CHUNK_SOLO", .raw = "8192", .n = 8192 },
-    .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = "1025", .n = 1025 },
-    .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "17", .n = 17 },
-    .{ .name = "TF_Q27_COPY_ROWS", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q27_COPY_ROWS", .raw = "48", .n = 48 },
-    .{ .name = "TF_Q27_DFLASH_ADAPTIVE_BLOCK", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q27_DFLASH_ADAPTIVE_BLOCK", .raw = "1", .n = 1 },
-    .{ .name = "TF_Q27_DRAFT_SLOTS", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q27_DRAFT_SLOTS", .raw = "4294967295", .n = std.math.maxInt(u32) },
-    .{ .name = "TF_Q27_DFLASH_ABSORB_BATCH", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q27_DFLASH_ABSORB_BATCH", .raw = "1", .n = 1 },
-    .{ .name = "TF_Q27_MTP_GPU_PICK", .raw = "0", .n = 0 },
-    .{ .name = "TF_Q27_MTP_GPU_PICK", .raw = "1", .n = 1 },
-    .{ .name = "TF_HEAD_GEOMETRY", .raw = "0", .n = 0 },
-    .{ .name = "TF_PROMPT_ROWS", .raw = "128", .n = 128 },
-    .{ .name = "TF_PROMPT_ROWS", .raw = "2048", .n = 2048 },
-    .{ .name = "TF_ANE_COLUMNS", .raw = "0", .n = 0 },
-    .{ .name = "TF_ANE_COLUMNS", .raw = "3072", .n = 3072 },
-    .{ .name = "TF_FLASHNEXT_SCALE_INDEX", .raw = "0", .n = 0 },
-    .{ .name = "TF_FLASHNEXT_SCALE_INDEX", .raw = "1", .n = 1 },
-    .{ .name = "GLM_EHPROJ_NAX", .raw = "0", .n = 0 },
-    .{ .name = "GLM_EHPROJ_NAX", .raw = "1", .n = 1 },
-    .{ .name = "GLM_ROUND_PROF", .raw = "0", .n = 0 },
-    .{ .name = "GLM_ROUND_PROF", .raw = "1", .n = 1 },
-    .{ .name = "GLM_POOL_TOKENS", .raw = "1024", .n = 1024 },
-    .{ .name = "GLM_POOL_TOKENS", .raw = " 2000000 ", .n = 2000000 },
-    .{ .name = "GLM_POOL_TOKENS", .raw = "4294967231", .n = 4294967231 },
-    .{ .name = "TF_QWEN27_SLOT_RESUME", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN27_SLOT_RESUME", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN27_SHARED_PREFIX", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN27_SHARED_PREFIX", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN27_METAL_KV_PAGES", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN27_METAL_KV_PAGES", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN27_JOIN", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN27_JOIN", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN27_TIED_HEAD", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN27_TIED_HEAD", .raw = "1", .n = 1 },
-    .{ .name = "TF_MTP_DRAFTS", .raw = "3", .n = 3 },
-    .{ .name = "TF_MTP_PLAIN_GUARD", .raw = "1", .n = 1 },
-    .{ .name = "TF_MTP_BITS", .raw = "4", .n = 4 },
-    .{ .name = "TF_MTP_BITS", .raw = "16", .n = 16 },
-    .{ .name = "TF_QWEN35_METAL_KV_PAGES", .raw = "0", .n = 0 },
-    .{ .name = "TF_QWEN35_METAL_KV_PAGES", .raw = "1", .n = 1 },
-    .{ .name = "TF_QWEN35_CHUNK", .raw = "128", .n = 128 },
-    .{ .name = "TF_QWEN35_CHUNK", .raw = "512", .n = 512 },
-    .{ .name = "XPU_A8_BITS", .raw = "4", .n = 4 },
-    .{ .name = "XPU_A8_BITS", .raw = "8", .n = 8 },
-    .{ .name = "XPU_TP", .raw = "1", .n = 1 },
-    .{ .name = "XPU_TP", .raw = "2", .n = 2 },
-    .{ .name = "XPU_TP", .raw = "4", .n = 4 },
-    .{ .name = "XPU_DUMP_H", .raw = "/tmp/qwen27_h.bin", .n = 0 },
-    .{ .name = "XPU_CTX", .raw = "16384", .n = 16384 },
-    .{ .name = "XPU_MTP", .raw = "0", .n = 0 },
-    .{ .name = "XPU_MTP", .raw = "1", .n = 1 },
-    .{ .name = "XPU_MTP_DEPTH", .raw = "6", .n = 6 },
-    .{ .name = "XPU_MTP_CONF", .raw = "-0.4", .n = @bitCast(@as(f64, -0.4)) },
-    .{ .name = "XPU_CHUNK", .raw = "64", .n = 64 },
-    .{ .name = "XPU_CHUNK_SOLO", .raw = "2048", .n = 2048 },
-    .{ .name = "XPU_VERIFY_TEST", .raw = "0", .n = 0 },
-    .{ .name = "XPU_VERIFY_TEST", .raw = "1", .n = 1 },
-    .{ .name = "XPU_FLASHNEXT_WARM", .raw = "0", .n = 0 },
-    .{ .name = "XPU_FLASHNEXT_WARM", .raw = "1", .n = 1 },
-    .{ .name = "XPU_DEVICE_ID", .raw = "0xe223", .n = 0xe223 },
-    .{ .name = "XPU_DEVICE_ID", .raw = "57891", .n = 57891 },
-    .{ .name = "LFM3_FUSE", .raw = "7", .n = 7 },
-    .{ .name = "TF_SLIDE_POCKET_KEY", .raw = "auto", .n = 0 },
-    .{ .name = "TF_SLIDE_POCKET_KEY", .raw = "reply", .n = 1 },
-    .{ .name = "TF_SLIDE_POCKET_KEY", .raw = "subject", .n = 2 },
-    .{ .name = "TF_SLIDE_POCKET_KEY", .raw = "both", .n = 3 },
-    .{ .name = "TF_SLIDE_FIT_GIB", .raw = "4", .n = 4 },
-    .{ .name = "TF_SLIDE_TAKE_OUT_CHECK", .raw = "0", .n = 0 },
-    .{ .name = "TF_SLIDE_TAKE_OUT_CHECK", .raw = "1", .n = 1 },
-    .{ .name = "TF_SLIDE_TAP_CHECK", .raw = "0", .n = 0 },
-    .{ .name = "TF_SLIDE_TAP_CHECK", .raw = "1", .n = 1 },
-    .{ .name = "TF_SLIDE_POCKET_DUMP", .raw = "/tmp/pocket rows", .n = 0 },
-    .{ .name = "TENSORFOLD_CUDA_KERNELS", .raw = "/tmp/captured set", .n = 0 },
-    .{ .name = "TF_NCCL_LIB", .raw = "/fixture/nccl/libnccl.so.2", .n = 0 },
-    .{ .name = "TF_SLIDE_FORGET_FAIL", .raw = " 0 ", .n = 0 },
-    .{ .name = "TF_METAL4", .raw = "0", .n = 0 },
-    .{ .name = "TF_METAL4", .raw = "1", .n = 1 },
-    .{ .name = "TF_METAL4_TIMELINE", .raw = "0", .n = 0 },
-    .{ .name = "TF_METAL4_TIMELINE", .raw = "3", .n = 3 },
-    .{ .name = "TF_DSV41_ROUND_PROF", .raw = "1", .n = 1 },
-    .{ .name = "TF_DSV41_SMALL", .raw = "1", .n = 1 },
-    .{ .name = "TF_DSV41_ASSETS", .raw = "deepseek assets", .n = 0 },
-    .{ .name = "TF_DSV41_ENGRAM_DIR", .raw = "engram-rows", .n = 0 },
-    .{ .name = "TF_DSV41_ENGRAM_VERIFY", .raw = "full", .n = 1 },
-    .{ .name = "TF_DSV41_ENGRAM_CACHE", .raw = "0", .n = 0 },
-    .{ .name = "TF_DSV41_DSPARK_BLOCK", .raw = "7", .n = 7 },
-    .{ .name = "TF_DSV41_MARKOV_GPU", .raw = "1", .n = 1 },
-    .{ .name = "TENSORFOLD_API_KEY", .raw = " example-key-1, example-key-2\n", .n = 0 },
-    .{ .name = "HF_TOKEN", .raw = " hf_Example\n", .n = 0 },
-    .{ .name = "HUGGING_FACE_HUB_TOKEN", .raw = "hf_Example", .n = 0 },
-    .{ .name = "HF_TOKEN_PATH", .raw = "/srv/hf/token", .n = 0 },
-    .{ .name = "TF_NEMOTRON_RANK", .raw = "1", .n = 1 },
-    .{ .name = "TF_NEMOTRON_WORLD", .raw = "2", .n = 2 },
-    .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
-    .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
-    .{ .name = "TF_HY4_ENGRAM", .raw = "gpu", .n = 2 },
-    .{ .name = "TF_HY4_DRAFT_BITS", .raw = "8", .n = 8 },
-    .{ .name = "TENSORFOLD_PARALLEL", .raw = "4", .n = 4 },
-    .{ .name = "TENSORFOLD_PARALLEL", .raw = " 8\t", .n = 8 },
-    .{ .name = "TENSORFOLD_PARALLEL", .raw = "4096", .n = 4096 },
-    .{ .name = "TENSORFOLD_PARALLEL", .raw = "auto", .n = 0 },
-    .{ .name = "TENSORFOLD_PARALLEL", .raw = "AUTO", .n = 0 },
-    .{ .name = "TF_DSV41_CALIB", .raw = " ZIG\n", .n = 4 },
-    .{ .name = "TF_DSV41_CALIB", .raw = "Measure", .n = 3 },
-    .{ .name = "TF_DSV41_CALIB_DIR", .raw = "calib tables", .n = 0 },
-    .{ .name = "TF_DSV41_CALIB_SHAPE", .raw = "FIT", .n = 1 },
-    .{ .name = "TF_DSV41_CALIB_STAT", .raw = "Median", .n = 0 },
-    .{ .name = "TF_DSV41_CALIB_REPS", .raw = "50", .n = 50 },
-    .{ .name = "TF_DSV41_CALIB_FILE", .raw = "tables/calib-zig.json", .n = 0 },
-    .{ .name = "TF_DSV41_CALIB_WARM", .raw = "0", .n = 0 },
-    .{ .name = "TF_DSV41_CALIB_RECHECK", .raw = "8", .n = 8 },
-    .{ .name = "TF_DSV41_CALIB_CYCLE", .raw = "0", .n = 0 },
-    .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },
-    .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = " 600000 ", .n = 600000 },
-    .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "0", .n = 0 },
+const valid_cases = @import("environment_valid_cases.zig").valid;
+const valid = valid_cases ++ @import("environment_qwen35_fork_prefill_valid.zig").cases(@TypeOf(valid_cases[0])) ++ @import("environment_qwen35_head_pair_valid.zig").cases(@TypeOf(valid_cases[0])) ++ [_]@TypeOf(valid_cases[0]){
+    .{ .name = "TF_GEMMA4_FORK_PREFILL", .raw = "1", .n = 1 },
+    .{ .name = "TF_GEMMA4_GRAMMAR_HISTORY", .raw = "1", .n = 1 },
+    .{ .name = "TF_GEMMA4_SHARED_GRAMMAR", .raw = "1", .n = 1 },
+    .{ .name = "TF_QWEN35_CUDA_TAIL", .raw = "1", .n = 1 },
+    .{ .name = "TF_QWEN4_METAL_PROJECTION", .raw = "scalar", .n = 0 },
+    .{ .name = "TENSORFOLD_GEMMA_CACHE_POOL", .raw = "/tmp/tf-cache", .n = 0 },
 };
 
+/// An environment whose carveout flag and source are set by the test, for the settings a source owns.
+const CarveEnv = struct {
+    name: []const u8,
+    raw: ?[]const u8,
+    carveout: []const u8,
+    source: ?[]const u8 = null,
+    pub fn get(v: CarveEnv, n: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, n, v.name)) return v.raw;
+        if (std.mem.eql(u8, n, "TF_CUDA_CARVEOUT")) return v.carveout;
+        if (std.mem.eql(u8, n, "TF_CUDA_CARVEOUT_SOURCE")) return v.source;
+        return null;
+    }
+};
+test "environment: the daemon's settings are skipped while the carveout is off or the card is the source, and refused by name otherwise" {
+    const names = [_][]const u8{
+        "TF_CUDA_CARVEOUT_SOURCE",
+        "TF_CUDA_CARVEOUT_SOCKET",
+        "TF_CUDA_CARVEOUT_KEY",
+        "TF_CUDA_CARVEOUT_KEY_FILE",
+    };
+    for (names) |name| {
+        const off = try e.refusal(a, CarveEnv{ .name = name, .raw = "typo\x1b", .carveout = "0", .source = "daemon" }, all);
+        try t.expectEqual(@as(?[]const u8, null), off);
+        const why = (try e.refusal(a, CarveEnv{ .name = name, .raw = "typo\x1b", .carveout = "1", .source = "daemon" }, all)).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, name) != null);
+        // with the card as the source only the source's own row is read of these
+        const card = try e.refusal(a, CarveEnv{ .name = name, .raw = "typo\x1b", .carveout = "1" }, all);
+        if (std.mem.eql(u8, name, "TF_CUDA_CARVEOUT_SOURCE")) {
+            try t.expect(card != null);
+            a.free(card.?);
+        } else try t.expectEqual(@as(?[]const u8, null), card);
+    }
+}
+test "environment: the DRM card's setting is read only when the carveout is on and the card is its source" {
+    const bad: CarveEnv = .{ .name = "TF_DRM_CARD", .raw = "card\x1b", .carveout = "0" };
+    try t.expectEqual(@as(?[]const u8, null), try e.refusal(a, bad, all));
+    var lent = bad;
+    lent.carveout = "1";
+    lent.source = "daemon";
+    try t.expectEqual(@as(?[]const u8, null), try e.refusal(a, lent, all));
+    for ([_]?[]const u8{ null, "drm" }) |source| {
+        var card = bad;
+        card.carveout = "1";
+        card.source = source;
+        const why = (try e.refusal(a, card, all)).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, "TF_DRM_CARD") != null);
+    }
+}
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
     for (valid) |c| {
         try t.expectEqual(@as(?u64, c.n), try e.parse(c.name, c.raw));
@@ -291,7 +105,7 @@ test "environment: valid forms remain raw numbers before existing consumer clamp
     }
     for (e.rules) |r| {
         for ([_][]const u8{ "", " ", "\t \n" }) |raw| {
-            if (r.blank_default) try t.expectEqual(@as(?u64, null), try e.parse(r.name, raw)) else try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
+            if (r.blank_default and (!r.empty_default_only or raw.len == 0)) try t.expectEqual(@as(?u64, null), try e.parse(r.name, raw)) else try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
         }
         // own scope tests: deepseek_v41/env_validate_test.zig, glm/cuda_env_test.zig, environment_flashnext_test.zig
         if (r.scope == .dsv41 or r.scope == .glm or r.scope == .flashnext) continue;
@@ -302,49 +116,57 @@ test "environment: valid forms remain raw numbers before existing consumer clamp
         try t.expect(covered);
     }
 }
-
 test "environment: range, enum, whitespace and native prompt geometry refusals are explicit" {
     for ([_][2][]const u8{
-        .{ "TENSORFOLD_MAX_PDF_PAGES", "0" },          .{ "TENSORFOLD_PRESSURE_CACHE_PERCENT", "101" },
-        .{ "TENSORFOLD_PREFIX_WAIT_MS", "+1" },        .{ "TENSORFOLD_RESTORE_PREFETCH", "+1" },
-        .{ "TF_CUDA_SEGMENTS", "0" },                  .{ "TF_CUDA_SEGMENTS", "5" },
-        .{ "TF_CUDA_CARVEOUT", "true" },               .{ "TF_CUDA_CARVEOUT", "01" },
-        .{ "TF_CUDA_CARVEOUT_MIB", "0" },              .{ "TF_CUDA_CARVEOUT_MIB", "18446744073709551615" },
-        .{ "TF_ROCE_GID_INDEX", "2147483648" },        .{ "TF_PROMPT_ROWS", "16" },
-        .{ "TF_PROMPT_ROWS", "129" },                  .{ "TF_PROMPT_ROWS", "2064" },
-        .{ "TF_PROMPT_ROWS", " 512" },                 .{ "XPU_A8_BITS", "04" },
-        .{ "XPU_A8_BITS", "16" },                      .{ "XPU_TP", "0" },
-        .{ "XPU_TP", "3" },                            .{ "XPU_TP", " 4" },
-        .{ "XPU_CTX", "0" },                           .{ "XPU_CTX", "262145" },
-        .{ "XPU_CHUNK", "0" },                         .{ "XPU_CHUNK", "2049" },
-        .{ "XPU_CHUNK_SOLO", "0" },                    .{ "XPU_CHUNK_SOLO", "2049" },
-        .{ "XPU_MTP_DEPTH", "0" },                     .{ "XPU_MTP_DEPTH", "16" },
-        .{ "XPU_DEVICE_ID", "0" },                     .{ "XPU_DEVICE_ID", "0xzz" },
-        .{ "TF_SLIDE_POCKET_KEY", "AUTO" },            .{ "TF_DRAMA_PREFILL_ROWS", "4096x" },
-        .{ "TF_DRAMA_REFERENCE_CACHE", "4294967296" }, .{ "TF_DSPINE_WINDOW", "0" },
-        .{ "TF_DSPINE_WINDOW", "15" },                 .{ "TF_DSPINE_WINDOW", "8193" },
-        .{ "TF_QWEN_KV_PAGE_TEST", "2147483648" },     .{ "TF_QWEN_KV_PAGE_TEST", "0" },
-        .{ "TF_Q27_GEMM", "wide" },                    .{ "TF_Q27_GEMM", "NARROW" },
-        .{ "TF_Q27_TAIL", "on" },                      .{ "TF_Q27_TAIL", "OFF" },
-        .{ "TF_Q27_POCKET_OFF", "no\ncontrol" },       .{ "TF_QWEN_KEEP_LATE", "2" },
-        .{ "TF_TIMING", "2" },                         .{ "TF_NO_TREES", "true" },
-        .{ "TF_GEMMA4_ARGMAX_GRAPH", "2" },            .{ "TF_GEMMA4_ARGMAX_GRAPH", "on" },
-        .{ "TF_Q35_GROUP_PROJ", "2" },                 .{ "TF_Q35_GROUP_PROJ", "on" },
-        .{ "TF_QMMF_HALF_BN", "2" },                   .{ "TF_QMMF_HALF_BN", "on" },
-        .{ "TF_MINIMAX_GRAPHS", "2" },                 .{ "TF_MINIMAX_GRAPHS", "on" },
-        .{ "TF_MTP_TREES", "yes" },                    .{ "TF_MTP_BATCH", "off" },
-        .{ "TF_QWEN_POOL_LOG", "true" },               .{ "TF_COST_KEY_TRACE", "on" },
-        .{ "TF_COST_KEY_TRACE", "on" },                .{ "TF_ROCE_HCA", "rocep1s0f0,roceP2p1s0f0,rocep1s0f1" },
-        .{ "GLM_POOL_TOKENS", "0" },                   .{ "GLM_POOL_TOKENS", "1023" },
-        .{ "GLM_POOL_TOKENS", "4294967232" },          .{ "GLM_POOL_TOKENS", "2k" },
-        .{ "GLM_POOL_TOKENS", "+2000000" },            .{ "GLM_POOL_TOKENS", "-1" },
-        .{ "GLM_POOL_TOKENS", "1e6" },                 .{ "GLM_POOL_TOKENS", "lots" },
-        .{ "TF_MTP_BITS", "8" },
+        .{ "TENSORFOLD_MAX_PDF_PAGES", "0" },                     .{ "TENSORFOLD_PRESSURE_CACHE_PERCENT", "101" },
+        .{ "TF_QWEN35_CPU_THREADS", "0" },                        .{ "TF_QWEN35_CPU_THREADS", "256" },
+        .{ "TF_QWEN35_CPU_WINDOWS", "yes" },                      .{ "TF_QWEN35_CPU_TRACE", "2" },
+        .{ "TF_CUDA_SEGMENTS", "0" },                             .{ "TF_CUDA_SEGMENTS", "5" },
+        .{ "TF_CUDA_CARVEOUT", "true" },                          .{ "TF_CUDA_CARVEOUT", "01" },
+        .{ "TF_CUDA_CARVEOUT_SOURCE", "1" },                      .{ "TF_CUDA_CARVEOUT_SOURCE", "drm " },
+        .{ "TF_CUDA_CARVEOUT_MIB", "0" },                         .{ "TF_CUDA_CARVEOUT_MIB", "18446744073709551615" },
+        .{ "TF_ROCE_GID_INDEX", "2147483648" },                   .{ "TF_PROMPT_ROWS", "16" },
+        .{ "TF_PROMPT_ROWS", "129" },                             .{ "TF_PROMPT_ROWS", "2064" },
+        .{ "TF_PROMPT_ROWS", " 512" },                            .{ "XPU_A8_BITS", "04" },
+        .{ "XPU_A8_BITS", "16" },                                 .{ "XPU_TP", "0" },
+        .{ "XPU_TP", "3" },                                       .{ "XPU_TP", " 4" },
+        .{ "XPU_CTX", "0" },                                      .{ "XPU_CTX", "262145" },
+        .{ "XPU_CHUNK", "0" },                                    .{ "XPU_CHUNK", "8193" },
+        .{ "XPU_CHUNK_SOLO", "0" },                               .{ "XPU_CHUNK_SOLO", "8193" },
+        .{ "XPU_MTP_DEPTH", "0" },                                .{ "XPU_MTP_DEPTH", "16" },
+        .{ "XPU_DEVICE_ID", "0" },                                .{ "XPU_DEVICE_ID", "0xzz" },
+        .{ "TF_SLIDE_POCKET_KEY", "AUTO" },                       .{ "TF_DRAMA_PREFILL_ROWS", "4096x" },
+        .{ "TF_DRAMA_REFERENCE_CACHE", "4294967296" },            .{ "TF_DSPINE_WINDOW", "0" },
+        .{ "TF_DSPINE_WINDOW", "15" },                            .{ "TF_DSPINE_WINDOW", "8193" },
+        .{ "TF_QWEN_KV_PAGE_TEST", "2147483648" },                .{ "TF_QWEN_KV_PAGE_TEST", "0" },
+        .{ "TF_Q27_GEMM", "wide" },                               .{ "TF_Q27_GEMM", "NARROW" },
+        .{ "TF_QWEN4_CUDA_EXL3", "2" },                           .{ "TF_QWEN4_CUDA_EXL3", "true" },
+        .{ "TF_Q27_TAIL", "on" },                                 .{ "TF_Q27_TAIL", "OFF" },
+        .{ "TF_QWEN4_METAL_PROJECTION", "wide" },                 .{ "TF_QWEN4_METAL_PROJECTION", "SCALAR" },
+        .{ "TF_Q27_POCKET_OFF", "no\ncontrol" },                  .{ "TF_QWEN_KEEP_LATE", "2" },
+        .{ "TF_TIMING", "2" },                                    .{ "TF_NO_TREES", "true" },
+        .{ "TF_GEMMA4_ARGMAX_GRAPH", "2" },                       .{ "TF_GEMMA4_ARGMAX_GRAPH", "on" },
+        .{ "TF_Q35_GROUP_PROJ", "2" },                            .{ "TF_Q35_GROUP_PROJ", "on" },
+        .{ "TF_QMMF_HALF_BN", "2" },                              .{ "TF_QMMF_HALF_BN", "on" },
+        .{ "TF_QMMF_EXACT_TILE", "2" },                           .{ "TF_QMMF_EXACT_TILE", "on" },
+        .{ "TF_MINIMAX_GRAPHS", "2" },                            .{ "TF_MINIMAX_GRAPHS", "on" },
+        .{ "TF_MTP_TREES", "yes" },                               .{ "TF_MTP_BATCH", "off" },
+        .{ "TF_QWEN_POOL_LOG", "true" },                          .{ "TF_COST_KEY_TRACE", "on" },
+        .{ "TF_QWEN_GRAPH_STATS", "on" },                         .{ "TF_QWEN_DRAFT_FULL_HEAD", "on" },
+        .{ "TF_ROCE_HCA", "rocep1s0f0,roceP2p1s0f0,rocep1s0f1" }, .{ "GLM_POOL_TOKENS", "0" },
+        .{ "GLM_POOL_TOKENS", "1023" },                           .{ "GLM_POOL_TOKENS", "4294967232" },
+        .{ "GLM_POOL_TOKENS", "2k" },                             .{ "GLM_POOL_TOKENS", "+2000000" },
+        .{ "GLM_POOL_TOKENS", "-1" },                             .{ "GLM_POOL_TOKENS", "1e6" },
+        .{ "GLM_POOL_TOKENS", "lots" },                           .{ "TF_MTP_BITS", "8" },
+        .{ "TF_DSV41_MARKOV_TOPK", "257" },                       .{ "TF_GLM_KV_SPLIT", "ON" },
+        .{ "TF_GLM_KV_SPLIT", "true" },                           .{ "TF_PREFILL_CHUNK", "0" },
+        .{ "TF_PREFILL_CHUNK", "520" },                           .{ "TF_PREFILL_KEEP", "true" },
+        .{ "TF_PREFILL_AHEAD", "0" },                             .{ "TF_PREFILL_TIMEOUT_S", "0" },
+        .{ "TF_PREFILL_TIMEOUT_S", "86401" },
     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
     try t.expectEqual(@as(?u64, null), try e.parse("TF_CUDA_DEVICE", "   "));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_Q27_COPY_ROWS", "+0"));
 }
-
 test "environment: a path setting keeps its text exactly, reads blank as unset and refuses control characters" {
     const name = "TENSORFOLD_TOOL_ID_KEY_FILE";
     try t.expectEqualStrings("relative/k ey", (try e.path(name, "relative/k ey")).?);
@@ -359,6 +181,22 @@ test "environment: a path setting keeps its text exactly, reads blank as unset a
     try t.expect(std.mem.indexOf(u8, said, "PASTEDKEY") == null and std.mem.startsWith(u8, said, name ++ ": expected "));
     const refused = (try e.refusal(arena.allocator(), Env{ .name = name, .raw = pasted }, all)).?;
     try t.expect(std.mem.indexOf(u8, refused, "PASTEDKEY") == null);
+    // the daemon's key row holds the secret itself: the same refusal, with the carveout on and the daemon as the source
+    const secret = (try e.refusal(arena.allocator(), CarveEnv{ .name = "TF_CUDA_CARVEOUT_KEY", .raw = pasted, .carveout = "1", .source = "daemon" }, all)).?;
+    try t.expect(std.mem.indexOf(u8, secret, "PASTEDKEY") == null and std.mem.indexOf(u8, secret, "TF_CUDA_CARVEOUT_KEY") != null);
+}
+
+test "environment: a switch-only setting stays out of an opt-out startup and is refused with --allow-switch" {
+    const name = "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S";
+    try t.expect((try e.refusal(a, Env{ .name = name, .raw = "typo" }, .{})) == null); // the switch is off
+    try t.expect((try e.refusal(a, Env{ .name = name, .raw = "0" }, .{})) == null);
+    for ([_][]const u8{ "typo", "0", "601", "-1" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .model_switch = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, name) != null);
+    }
+    try t.expect(try e.value(u64, name, null, 120) == 120);
 }
 
 test "environment: explicit flags and disabled features retain their old precedence" {
@@ -426,6 +264,18 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
 }
 
+test "environment: the host-wait switch is exact 0 or 1, refused by name when the CUDA backend starts" {
+    const name = "TF_CUDA_HOST_WFE";
+    for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .cuda = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, name) != null);
+    }
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+}
 test "environment: the keep-others switch is exact 0 or 1, checked when the CUDA backend starts" {
     const name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS";
     for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
@@ -503,7 +353,7 @@ test "environment: a legacy alias is checked only while its canonical name is un
 }
 
 test "environment: the Metal Qwen and slide-learning switches take their forms, read blank as unset and name a refusal" {
-    const flags = [_][:0]const u8{ "GLM_ROUND_PROF", "TF_Q27_MTP_GPU_PICK", "TF_QWEN27_SLOT_RESUME", "TF_QWEN27_SHARED_PREFIX", "TF_QWEN27_METAL_KV_PAGES", "TF_QWEN27_JOIN", "TF_QWEN27_TIED_HEAD", "TF_QWEN35_METAL_KV_PAGES", "TF_SLIDE_TAKE_OUT_CHECK", "TF_SLIDE_TAP_CHECK" };
+    const flags = [_][:0]const u8{ "GLM_ROUND_PROF", "TF_Q27_MTP_GPU_PICK", "TF_QWEN27_MESSAGE_STARTS", "TF_QWEN27_SLOT_RESUME", "TF_QWEN27_SHARED_PREFIX", "TF_QWEN27_METAL_KV_PAGES", "TF_QWEN27_JOIN", "TF_QWEN27_TIED_HEAD", "TF_QWEN35_METAL_KV_PAGES", "TF_INK2_PROF", "TF_INKLING2_DRAFT_HEAD_Q4", "TF_INKLING2_BATCH_RESET", "GLM_DRAFT_HEAD_Q4", "TF_SLIDE_TAKE_OUT_CHECK", "TF_SLIDE_TAP_CHECK", "TF_INKLING2_PREFILL_CHUNKS", "TF_INKLING2_FEWER_LAUNCHES", "TF_INKLING2_UNIT_SUMS" };
     for (flags) |name| {
         try t.expectEqual(@as(?u64, 0), try e.parse(name, "0"));
         try t.expectEqual(@as(?u64, 1), try e.parse(name, "1"));
@@ -524,6 +374,34 @@ test "environment: the Metal Qwen and slide-learning switches take their forms, 
     try t.expect(!(try e.value(bool, "TF_QWEN27_TIED_HEAD", null, false)) and try e.value(bool, "TF_QWEN27_TIED_HEAD", "1", false));
     try t.expect(try e.value(bool, "TF_QWEN35_METAL_KV_PAGES", "1", false));
     try t.expect(!(try e.value(bool, "TF_Q27_MTP_GPU_PICK", null, false)) and try e.value(bool, "TF_Q27_MTP_GPU_PICK", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_PREFILL_CHUNKS", null, false)) and !(try e.value(bool, "TF_INKLING2_PREFILL_CHUNKS", "0", false)) and try e.value(bool, "TF_INKLING2_PREFILL_CHUNKS", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", null, false)) and !(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", " ", false)) and !(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", "0", false)) and try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_BATCH_RESET", null, false)) and !(try e.value(bool, "TF_INKLING2_BATCH_RESET", " ", false)) and !(try e.value(bool, "TF_INKLING2_BATCH_RESET", "0", false)) and try e.value(bool, "TF_INKLING2_BATCH_RESET", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_UNIT_SUMS", null, false)) and !(try e.value(bool, "TF_INKLING2_UNIT_SUMS", " ", false)) and !(try e.value(bool, "TF_INKLING2_UNIT_SUMS", "0", false)) and try e.value(bool, "TF_INKLING2_UNIT_SUMS", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INK2_PROF", null, false)) and !(try e.value(bool, "TF_INK2_PROF", " ", false)) and !(try e.value(bool, "TF_INK2_PROF", "0", false)) and try e.value(bool, "TF_INK2_PROF", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", null, false)) and !(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", " ", false)) and !(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", "0", false)) and try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", "1", false));
+}
+
+test "environment: BF16 matvec accepts only 1, 2, 4 or 8 and defaults to four" {
+    for ([_]u64{ 1, 2, 4, 8 }) |value| {
+        const raw = switch (value) {
+            1 => "1",
+            2 => "2",
+            4 => "4",
+            8 => "8",
+            else => unreachable,
+        };
+        try t.expectEqual(@as(?u64, value), try e.parse("TF_BF16_MATVEC_OUTPUTS", raw));
+        try t.expectEqual(value, try e.value(u32, "TF_BF16_MATVEC_OUTPUTS", raw, 4));
+    }
+    try t.expectEqual(@as(?u64, 4), try e.parse("TF_BF16_MATVEC_OUTPUTS", "04"));
+    for ([_]?[]const u8{ null, "", " ", "\t" }) |raw| try t.expectEqual(@as(u32, 4), try e.value(u32, "TF_BF16_MATVEC_OUTPUTS", raw, 4));
+    for ([_][]const u8{ "0", "3", "16", "4x", "-1" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, e.parse("TF_BF16_MATVEC_OUTPUTS", raw));
+        const why = (try e.refusal(a, Env{ .name = "TF_BF16_MATVEC_OUTPUTS", .raw = raw }, all)).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, "TF_BF16_MATVEC_OUTPUTS") != null);
+    }
 }
 
 test "rank aliases name their flag and refuse from their retirement release" {
@@ -568,7 +446,7 @@ test "environment: TENSORFOLD_PARALLEL takes the flag over the setting, blank ke
 }
 
 test "environment: a malformed calibration setting stops a Metal start naming the setting, its text and the accepted forms" {
-    const metal: e.Flags = .{ .metal = true };
+    const metal: e.Flags = .{ .metal = true, .dsv41 = true };
     const bad = [_]struct { name: []const u8, raw: []const u8 }{
         .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "abc" },
         .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "600001" },
@@ -587,11 +465,93 @@ test "environment: a malformed calibration setting stops a Metal start naming th
         try t.expect((try e.refusal(a, Env{ .name = c.name, .raw = c.raw }, .{ .cuda = true })) == null);
     }
 }
+test "environment: canonical RoPE is strictly default-off with an explicit 1 opt-in" {
+    for ([_]?[]const u8{ null, "", " ", "0" }) |raw|
+        try t.expect(!try e.value(bool, "TF_CANONICAL_ROPE", raw, false));
+    try t.expect(try e.value(bool, "TF_CANONICAL_ROPE", "1", false));
+    try t.expectError(error.InvalidEnvironment, e.value(bool, "TF_CANONICAL_ROPE", "true", false));
+}
 
-test "environment: Qwen host GiB cap is strict, bounded and blank as unset" {
-    const name = "TF_QWEN_KV_HOST_GIB";
-    for ([_]?[]const u8{ null, "", " \t\r\n" }) |raw| try t.expectEqual(@as(u64, 0), try e.value(u64, name, raw, 0));
-    try t.expectEqual(@as(u64, 8), try e.value(u64, name, "8", 0));
-    try t.expectEqual(@as(u64, std.math.maxInt(u64) >> 30), try e.value(u64, name, "17179869183", 0));
-    for ([_][]const u8{ "0", "-1", "bad", "1.5", "17179869184" }) |raw| try t.expectError(error.InvalidEnvironment, e.value(u64, name, raw, 0));
+test "environment: each stage ring setting is refused by name past its rank bounds, list form or path form" {
+    for ([_][2][]const u8{
+        .{ "TF_STAGE_RANK", "64" },                 .{ "TF_STAGE_RANK", "+1" },
+        .{ "TF_STAGE_WORLD", "1" },                 .{ "TF_STAGE_WORLD", "65" },
+        .{ "TF_STAGE_PEERS", "a:1,b:0" },           .{ "TF_STAGE_PEERS", "a:1,:2" },
+        .{ "TF_STAGE_PEERS", "a:1,b" },             .{ "TF_STAGE_PEERS", "a:1," },
+        .{ "TF_STAGE_PEERS", "a:65536" },           .{ "TF_STAGE_PEERS", "a:+7" },
+        .{ "TF_STAGE_SECRET_FILE", "/tmp/a\x7fb" }, .{ "TF_STAGE_SECRET_FILE", "/tmp/a\tb" },
+        .{ "TF_STAGE_TIMEOUT_S", "0" },             .{ "TF_STAGE_TIMEOUT_S", "+5" },
+        .{ "TF_STAGE_LAYOUT", "0:32;32:64" },       .{ "TF_STAGE_LAYOUT", "0:32,32:" },
+        .{ "TF_STAGE_LAYOUT", "0:-1" },             .{ "TF_STAGE_LAYOUT", "0:4294967296" },
+    }) |c| {
+        try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+        const why = (try e.refusal(a, Env{ .name = c[0], .raw = c[1] }, .{ .stage = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.startsWith(u8, why, c[0]));
+        try t.expect((try e.refusal(a, Env{ .name = c[0], .raw = c[1] }, .{ .cuda = true })) == null);
+    }
+    var peers: [65 * 4]u8 = undefined;
+    for (0..65) |i| @memcpy(peers[4 * i ..][0..4], "a:1,");
+    try t.expectEqual(@as(?u64, 64), try e.parse("TF_STAGE_PEERS", peers[0 .. 64 * 4 - 1]));
+    try t.expectError(error.InvalidEnvironment, e.parse("TF_STAGE_PEERS", peers[0 .. 65 * 4 - 1]));
+}
+
+test "environment: Qwen27 stack rows is a separate strict default-off opt-in" {
+    const name = "TF_Q27_STACK_ROWS";
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+    try t.expectError(error.InvalidEnvironment, e.value(bool, name, "true", false));
+}
+
+test "environment: the CPU engine's settings are refused only by a build that serves the CPU engine" {
+    for ([_][]const u8{ "TF_QWEN35_CPU_THREADS", "TF_QWEN35_CPU_WINDOWS", "TF_QWEN35_CPU_TRACE" }) |name| {
+        const bad = Env{ .name = name, .raw = "typo" };
+        for ([_]e.Flags{ .{ .cuda = true }, .{ .hip = true }, .{ .metal = true }, .{ .xpu = true } }) |gpu| try t.expect(try e.refusal(a, bad, gpu) == null);
+        const why = (try e.refusal(a, bad, .{ .cpu = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.startsWith(u8, why, name));
+    }
+}
+
+test "environment: EXL3 split count accepts the default boundaries and refuses 33" {
+    const name = "TF_EXL3_ROW_SPLIT_K";
+    try t.expectEqual(@as(?u64, null), try e.parse(name, null));
+    for ([_]u64{ 0, 1, 2, 3, 16, 32 }) |n| {
+        var buf: [8]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&buf, "{d}", .{n});
+        try t.expectEqual(@as(?u64, n), try e.parse(name, raw));
+    }
+    try t.expectError(error.InvalidEnvironment, e.parse(name, "33"));
+}
+
+test "environment: Qwen4 CUDA EXL3 item batching defaults off and accepts only 16 as the opt-in" {
+    const name = "TF_QWEN4_CUDA_EXL3_ITEMS";
+    try std.testing.expectEqual(@as(u64, 0), try e.value(u64, name, null, 0));
+    try std.testing.expectEqual(@as(u64, 16), try e.value(u64, name, "16", 0));
+    try std.testing.expectError(error.InvalidEnvironment, e.value(u64, name, "32", 0));
+}
+
+test "environment: Gemma cache pool is strictly default-off and paths retain named validation" {
+    const name = "TENSORFOLD_GEMMA_CACHE_POOL";
+    for ([_]?[]const u8{ null, "", " \t\r\n" }) |raw|
+        try std.testing.expect(try e.path(name, raw) == null);
+    try std.testing.expectEqualStrings("/tmp/tf-cache", (try e.path(name, " \t/tmp/tf-cache \r\n")).?);
+    try std.testing.expectError(error.InvalidEnvironment, e.path(name, "/tmp/a\nb"));
+}
+
+test "environment: the Qwen CUDA anchor and inline switches are exactly 0 or 1 and refuse blank text at startup" {
+    for ([_][:0]const u8{ "TF_QWEN35_CUDA_ANCHOR", "TF_QWEN35_CUDA_INLINE" }) |name| {
+        try t.expectEqual(@as(?u64, 0), try e.parse(name, "0"));
+        try t.expectEqual(@as(?u64, 1), try e.parse(name, "1"));
+        try t.expect(!try e.value(bool, name, null, false));
+        for ([_][]const u8{ "", " ", "\t", " \t\r\n", "2", "on" }) |raw| {
+            try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+            try t.expectError(error.InvalidEnvironment, e.value(bool, name, raw, false));
+            try t.expectError(error.InvalidEnvironment, e.checkScope(.cuda, Env{ .name = name, .raw = raw }));
+            const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, all)).?;
+            defer a.free(why);
+            try t.expect(std.mem.startsWith(u8, why, name));
+        }
+    }
 }

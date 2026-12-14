@@ -9,8 +9,8 @@ const drafter = @import("drafter.zig");
 const engines = @import("engines.zig");
 const serve = @import("serve.zig");
 const hf_text = @import("hf_text.zig");
-const model_text = @import("model_text.zig");
 const witness = @import("witness.zig");
+const confidential = @import("confidential.zig");
 const startup = @import("startup.zig");
 const slide_cli = @import("slide_cli.zig");
 const slide_key = @import("slide_key.zig");
@@ -24,20 +24,24 @@ const web_cli = @import("web_cli.zig");
 const chat_cli = @import("chat_cli.zig");
 const launch_cli = @import("launch_cli.zig");
 const device_cli = @import("device_cli.zig");
+const mcp = @import("mcp.zig");
 
-const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HOST] [--port PORT] [--unix-socket PATH] [--name NAME] [--chat-template FILE]" ++
-    " [--alias ALIAS] [--allowed-host NAME] [--allowed-origin ORIGIN] [--cors-origin ORIGIN] [--api-key API_KEY] [--api-key-file API_KEY_FILE] [--metrics-open] [--dashboard] [--log-json]" ++
-    " [--max-inflight N] [--max-inflight-per-key N] [--requests-per-second N] [--request-burst N]" ++
+const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HOST] [--port PORT] [--unix-socket PATH] [--listen-fd N] [--name NAME] [--chat-template FILE]" ++
+    " [--alias ALIAS] [--allowed-host NAME] [--allowed-origin ORIGIN] [--cors-origin ORIGIN] [--stall-seconds N] [--stall-exit] [--api-key API_KEY] [--api-key-file API_KEY_FILE] [--metrics-open] [--dashboard] [--log-json]" ++
+    " [--max-inflight N] [--max-inflight-per-key N] [--requests-per-second N] [--request-burst N] [--auto-fit]" ++
     " [--max-connections N] [--max-connections-per-address N] [--trusted-proxy ADDRESS]" ++
+    " [--vision] [--vision-urls] [--vision-pdf] [--vision-max-images N] [--vision-max-videos N] [--vision-image-tokens N] [--vision-image-share {request,fixed}] [--vision-video-tokens N] [--vision-image-cache-mib N] [--vision-max-side PX] [--vision-max-pixels PX] [--vision-max-image-bytes BYTES]" ++
     " [--context CONTEXT] [--profile stable] [--speed-up SETTINGS] [--prompt-cache-gib PROMPT_CACHE_GIB] [--prompt-cache-disk DIR]" ++
-    " [--prompt-cache-over-cap] [--cache-salt-per-key] [--learn] [--learn-dir LEARN_DIR] [--learn-gib LEARN_GIB]" ++
-    " [--learn-conversations] [--learn-daily-gib LEARN_DAILY_GIB] [--recall] [--recall-dir RECALL_DIR]" ++
+    " [--workspace DIR --workspace-state DIR]" ++
+    " [--prompt-cache-over-cap] [--cache-salt-per-key] [--learn] [--learn-dir LEARN_DIR] [--learn-gib LEARN_GIB] [--learn-reclaim-others]" ++
+    " [--learn-conversations] [--handover] [--learn-daily-gib LEARN_DAILY_GIB] [--spill-max-age DAYS] [--recall] [--recall-dir RECALL_DIR]" ++
     " [--recall-gib RECALL_GIB] [--recall-read-only] [--max-tokens MAX_TOKENS]" ++
     " [--temperature TEMPERATURE] [--top-p TOP_P] [--top-k TOP_K] [--min-p MIN_P] [--prompt-seed]" ++
     " [--thinking | --no-thinking] [--reasoning-effort {low,medium,high,xhigh}]" ++
     " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
     " [--drafter DRAFTER]" ++
-    " [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS]" ++
+    " [--glp FILE] [--glp-alpha ALPHA]" ++
+    " [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS] [--allow-switch NAME_OR_DIR]" ++
     " [--silence-floor-dbfs DBFS] [--silence-seconds SECONDS]" ++
     " [--silence-onset-s SECONDS] [--silence-onset-voiced-s SECONDS]" ++
     " [--silence-mid-s SECONDS] [--silence-mid-min-voiced-s SECONDS] [--silence-redraws N]" ++
@@ -45,8 +49,9 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
     " [--short-reply-ratio R] [--short-reply-chars-per-s CPS]" ++
     " [--register-redraw-st ST] [--register-redraw-high PERCENT] [--register-high-hz HZ]" ++
     " [--compact-at COMPACT_AT] [--compact-keep COMPACT_KEEP]" ++
-    " [--compact-memory COMPACT_MEMORY] [--slide] [--slide-graph SLIDE_GRAPH] [--slide-drift-gate] [--parallel PARALLEL]" ++
-    " [--cortheon] [--execution-witness] [--no-update-check] [--backend {auto,mlx,cuda}] [--device DEVICE]" ++
+    " [--compact-memory COMPACT_MEMORY] [--slide] [--slide-graph SLIDE_GRAPH] [--slide-drift-gate] [--slide-forget] [--parallel PARALLEL]" ++
+    " [--cortheon] [--execution-witness] [--myelin] [--myelin-cache-dir DIR] [--myelin-no-cache] [--myelin-day0]" ++
+    " [--no-update-check] [--backend {auto,mlx,cuda}] [--device DEVICE]" ++
     " [--segments SEGMENTS] model\n";
 const not_lanes = "--recall drafts from a record in the lane engine's rounds, " ++
     "which this model's engine does not run: serve it without --recall, --recall-dir, " ++
@@ -75,7 +80,7 @@ pub fn main(init: std.process.Init) !u8 {
     // help and a bare run lead with what this machine runs: the saved profile, or a quick scan with no driver
     if (argv.len == 2 and (std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "-h") or std.mem.eql(u8, argv[1], "help"))) {
         try std.Io.File.stdout().writeStreamingAll(io, device_cli.summary(init));
-        try std.Io.File.stdout().writeStreamingAll(io, "usage: tensorfold-native --version | capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | log [list|show ID|follow] [PATH] | slide rollback FOLDER | web [ARGS...] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | benchmark MODEL [flags] | chat [MODEL] [flags]\n" ++ usage_line);
+        try std.Io.File.stdout().writeStreamingAll(io, "usage: tensorfold-native --version | capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | tfq3 MODEL [flags] | log [list|show ID|follow] [PATH] | verify --model MODEL [flags] | slide rollback FOLDER | slide {pin|unpin} ID [flags] | web [ARGS...] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | serve --router [flags] | fit MODEL [--json] | benchmark MODEL [flags] | chat [MODEL] [flags] | mcp\n" ++ usage_line ++ @import("vision_limits_cli.zig").help_text);
         return 0;
     }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "device")) return device_cli.main(init, argv[2..]);
@@ -89,15 +94,26 @@ pub fn main(init: std.process.Init) !u8 {
         defer launch_writer.interface.flush() catch {};
         return launch_cli.command(&.{ .a = a, .io = io, .environ = init.environ_map, .out = &launch_writer.interface }, argv[2..]);
     }
+    if (argv.len >= 3 and std.mem.eql(u8, argv[1], "serve") and @import("router/args.zig").wanted(@ptrCast(argv[2..]))) {
+        // the router runs its children under POSIX signals and process groups; Windows refuses it by name
+        if (comptime @import("builtin").os.tag == .windows) {
+            std.debug.print("tensorfold serve --router is not supported on Windows yet: run tensorfold serve MODEL for each model\n", .{});
+            return 2;
+        } else return @import("router/router.zig").main(init, @ptrCast(argv[2..]), .{ .repos = RouterCheckpoints.repos, .memory = RouterCheckpoints.memory }, @import("build_options").version);
+    }
     if (argv.len >= 3 and std.mem.eql(u8, argv[1], "serve")) {
         for (argv[2..]) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try std.Io.File.stdout().writeStreamingAll(io, usage_line);
+            try std.Io.File.stdout().writeStreamingAll(io, usage_line ++ @import("vision_limits_cli.zig").help_text);
             return 0;
         };
     }
     // the checkpoint commands need no model, GPU or driver either
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "start")) return server_start.main(init, argv[2..]);
     if (argv.len >= 2 and checkpoint_cli.wants(@ptrCast(argv[1..]))) return checkpoint_cli.main(init, argv[1..]);
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "mcp")) {
+        log.init(io, true); // stdout carries protocol messages only, so no [tensorfold] line may reach it
+        return mcp.main(init, argv[2..], @import("build_options").version, &engines.capabilities);
+    }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "slide")) return slide_cli.main(init, argv[2..]);
     log.init(io, false);
     if (argv.len == 3 and std.mem.eql(u8, argv[1], "capabilities") and std.mem.eql(u8, argv[2], "--json")) {
@@ -120,7 +136,7 @@ pub fn main(init: std.process.Init) !u8 {
     // a chat with a running server works on every platform; chat_cli.zig refuses its own serve child on Windows
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "chat")) return chat_cli.main(init, argv[2..]);
     if (argv.len < 2 or !std.mem.eql(u8, argv[1], "serve")) {
-        std.debug.print("{s}usage: tensorfold-native capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | log [list|show ID|follow] [PATH] | slide rollback FOLDER | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | benchmark MODEL [flags] | chat [MODEL] [flags]\n", .{if (argv.len < 2) device_cli.summary(init) else ""});
+        std.debug.print("{s}usage: tensorfold-native capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | tfq3 MODEL [flags] | log [list|show ID|follow] [PATH] | verify --model MODEL [flags] | slide rollback FOLDER | slide {{pin|unpin}} ID [flags] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | serve --router [flags] | fit MODEL [--json] | benchmark MODEL [flags] | chat [MODEL] [flags] | mcp\n", .{if (argv.len < 2) device_cli.summary(init) else ""});
         return 2;
     }
     const started = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -141,6 +157,8 @@ pub fn main(init: std.process.Init) !u8 {
         else => |x| return x,
     };
     if (expanded.path) |path| log.line("config: {s} ({d} options)", .{ path, expanded.options });
+    // before the settings check reads them
+    if (try confidential.enforce(a, args, init.environ_map)) |why| return fail(why);
     if (try engines.environment(a, args)) |why| return fail(why);
     // TENSORFOLD_PARALLEL names the default lanes once the environment check passed; the flag wins.
     if (try @import("sys").environment.parallel(if (args.parallel_named) args.parallel else null, @import("sys").environment.Process.get(.{}, "TENSORFOLD_PARALLEL"))) |text| args.parallel = text;
@@ -152,6 +170,12 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("tensorfold: {s}\n", .{why});
         return 2;
     }
+    if (@import("listen_fd.zig").keyRefusal(args, init.environ_map.get("TENSORFOLD_API_KEY") orelse "")) |why| {
+        std.debug.print("tensorfold: {s}\n", .{why});
+        return 2;
+    }
+    // taken once, before the load: serving keeps the parent recorded now, so an exit during the load stops it
+    const inherited = if (args.listen_fd) |fd| @import("listen_fd.zig").open(fd) orelse return 2 else null;
     api.prompt_cache.status.named.store(args.dashboard, .monotonic); // before any store keeps a state
     if (witness.refusal(args, witness.keysNamed(a, args, init.environ_map.get("TENSORFOLD_API_KEY") orelse ""))) |why| {
         std.debug.print("tensorfold: {s}\n", .{why});
@@ -160,18 +184,26 @@ pub fn main(init: std.process.Init) !u8 {
     if (args.vision) for (@import("core").picture.runtime.warnings(io, a)) |warning| {
         if (warning) |message| log.line("warning: {s}", .{message});
     };
+    if (args.vision and !args.vision_video_tokens_set) videoDefault(a, io, &args);
     var problem: []const u8 = "";
     const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
+    if (try drafter.servedAsModel(a, io, args.model, dir)) |line| return fail(line); // before its text: it has none
+    if (!try drafter.validateFitqModel(a, io, dir, &problem)) return fail(problem);
     const backend = if (std.mem.eql(u8, args.backend, "auto")) @import("benchmark_server.zig").buildBackend() else args.backend;
-    const draft = try drafter.select(a, io, init.environ_map, dir, args.drafter, args.no_drafts, backend, &problem) orelse return fail(problem);
-    args.drafter = draft.dir;
-    args.drafter_name = draft.name;
-    if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
     const model_type = modelType(a, io, dir, &problem) catch |e| {
         if (e == error.OutOfMemory) return e;
         return fail(problem);
     };
+    const explicit_none = if (args.drafter) |n| std.mem.eql(u8, n, "none") else false;
+    const loop_cuda = std.mem.eql(u8, model_type, "sensenova_loop") and std.mem.eql(u8, backend, "cuda");
+    const draft = drafter.loopSelection(model_type, backend, args.drafter, dir) orelse
+        (try drafter.select(a, io, init.environ_map, dir, args.drafter, args.no_drafts, backend, &problem) orelse return fail(problem));
+    if (loop_cuda and draft.dir == null) args.no_drafts = true;
+    args.drafter = draft.dir;
+    args.drafter_name = if (explicit_none) "none" else draft.name;
+    if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
     if (args.silence.refusal(model_type) orelse args.redraw.refusal(model_type)) |why| return fail(why);
+    if (try @import("auto_fit_cli.zig").gate(a, io, dir, &args)) |why| return fail(why); // only under --auto-fit
     // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
     if (device_cli.serveRefusal(a, io, init.environ_map, model_type)) |why| return fail(why);
     // the model folder held while this process reads it, so a rollback refuses it: exclusive with --slide, else shared
@@ -182,7 +214,9 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer if (held) |h| h.release();
     if (held == null) log.line("{s}", .{unheld});
-    if (args.rank > 0) { // a rank above 0 serves no HTTP and loads no text: it runs rank 0's steps
+    // a stage ring's follower too; a bad TF_STAGE_RANK reads 0 here and rank 0's open refuses it by name
+    const stage_follower = (@import("sys").environment.read(u32, "TF_STAGE_RANK", 0) catch 0) > 0;
+    if (args.rank > 0 or stage_follower) { // a rank above 0 serves no HTTP and loads no text: it runs rank 0's steps
         if (!try engines.follow(a, gpa, io, dir, model_type, args, &problem)) return fail(problem);
         return 0;
     }
@@ -200,26 +234,30 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (witness_binary) |b| b.close(io);
     const witness_text = if (args.execution_witness) witness.stampText(gpa, io, dir, args.chat_template) else null;
     defer if (witness_text) |w| w.deinit();
-    const up = startup.both(io, loadText, .{ gpa, io, dir, args.chat_template, model_type, text_arena.allocator(), &text_problem }, openEngine, .{ a, gpa, io, dir, model_type, &args, draft.automatic, &problem }) catch |e| {
+    // --allow-switch: the backend's own ledger before the model loads: the per-domain baseline a close must return to
+    const owned_baseline: ?api.Owned = if (args.switching()) if (engines.owned) |read| read() else null else null;
+    const up = startup.both(io, loadText, .{ gpa, io, dir, args.chat_template, text_arena.allocator(), &text_problem }, openEngine, .{ a, gpa, io, dir, model_type, &args, draft.automatic, &problem }) catch |e| {
         if (text_problem.len > 0) return fail(text_problem);
         if (problem.len > 0) return fail(problem); // an engine that failed after saying why
+        if (args.auto_fit and e == error.OutOfMemory) return fail("--auto-fit: startup ran out of memory after planning; reduce context/cache or stop competing loads");
         return e;
     } orelse return fail(problem);
     defer up.text.deinit();
     _ = receipt.span(.server_setup);
     log.line("chat template: {s}", .{up.text.renderer()});
+    const workspace_model: ?[32]u8 = if (args.workspace != null) blk: {
+        const checkpoint = try @import("core").checkpoint_identity.fullIdentity(gpa, io, dir);
+        const tokenizer = try up.text.identity(a);
+        break :blk try @import("workspace.zig").modelIdentity(a, io, dir, checkpoint, tokenizer);
+    } else null;
     var record: ?*@import("engine_api").recall_store.Store = null;
     defer if (record) |r| r.close(); // after the engine below has stopped reading it
     var closer: Closer = .{ .opened = up.engine };
     defer closer.deinit();
     const served = hub.servedName(args.name, args.model, dir);
     problem = "";
-    record = switch (up.text) {
-        .hf => |hf| recall_open.open(gpa, io, a, args, hf, served, &problem) catch |e| {
-            return if (problem.len > 0) fail(problem) else e;
-        },
-        // a speech-only checkpoint has no tokenizer Recall could key on
-        .none => if (args.recall) return fail("--recall needs a text tokenizer; this checkpoint serves speech alone") else null,
+    record = recall_open.open(gpa, io, a, args, up.text, served, &problem) catch |e| {
+        return if (problem.len > 0) fail(problem) else e;
     };
     if (record) |r| if (!up.engine.engine.attachRecall(r)) return fail(not_lanes);
     const instruct = try instructSampling(a, io, dir, args, model_type, up.engine.engine.info().capability(.penalties), &problem);
@@ -231,7 +269,9 @@ pub fn main(init: std.process.Init) !u8 {
         .served = served,
         .recall = record,
         .model_dir = dir,
+        .release_tokenizer_json = up.text.release_tokenizer_json,
         .model_type = model_type,
+        .workspace_model = workspace_model,
         .reopen = .{ .ctx = &closer, .open = Reopen.open, .close_held = Reopen.closeHeld, .halt_held = Closer.halt, .replace = Reopen.replace },
         .sampling = try sampling(a, io, dir, args, model_type),
         .instruct = instruct,
@@ -242,7 +282,25 @@ pub fn main(init: std.process.Init) !u8 {
         .tool_id_key = if (tool_ids) |*key| key else null,
         .witness_binary = witness_binary,
         .witness_text = witness_text,
+        .listener = inherited,
+        .family_ok = engines.servesFamily,
+        .owned_baseline = owned_baseline,
+        .plan_make = engines.plan,
+        .owned = engines.owned,
+        .released_open = engines.released,
+        .text_identity = up.text.identity(a) catch null,
     });
+}
+
+/// --vision without --vision-video-tokens: with no video library, the floor, so no stream sets rows aside for videos.
+fn videoDefault(a: std.mem.Allocator, io: std.Io, args: *cli.Args) void {
+    const sys = @import("sys");
+    const exe = std.process.executableDirPathAlloc(io, a) catch null;
+    const tokens = cli.videoTokens(args.*, sys.optional_libraries.found(sys.optional_libraries.spec(.video), a, sys, exe));
+    if (tokens == args.vision_video_tokens) return;
+    const was = args.vision_video_tokens;
+    log.line("--vision: no video library loads, so --vision-video-tokens defaults to {d}, not {d}", .{ tokens, was });
+    args.vision_video_tokens = tokens;
 }
 
 /// engines.open; a drafter serve paired by itself that does not open leaves the target serving alone.
@@ -271,74 +329,14 @@ fn forgetFail(env: *const std.process.Environ.Map) !u32 {
     return @intCast((try @import("sys").environment.parse("TF_SLIDE_FORGET_FAIL", env.get("TF_SLIDE_FORGET_FAIL"))) orelse 0);
 }
 
-/// A speech-only checkpoint ships no tokenizer.json; ``none.text()`` refuses every text call, so routes see a refusal.
-const LoadedText = union(enum) {
-    hf: *hf_text.HfText,
-    none: NoText,
-
-    pub fn deinit(t: LoadedText) void {
-        switch (t) {
-            .hf => |hf| hf.deinit(),
-            .none => {},
-        }
-    }
-    pub fn text(t: LoadedText) model_text.Text {
-        return switch (t) {
-            .hf => |hf| hf.text(),
-            .none => NoText.text(),
-        };
-    }
-    pub fn renderer(t: LoadedText) []const u8 {
-        return switch (t) {
-            .hf => |hf| hf.renderer(),
-            .none => "none: this checkpoint serves speech alone",
-        };
-    }
-};
-
-/// The ``model_text.Text`` of a checkpoint without a tokenizer: every entry fails or is empty.
-const NoText = struct {
-    var state: NoText = .{};
-    fn text() model_text.Text {
-        return .{ .ctx = &state, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
-    }
-    fn encode(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: bool) model_text.Error![]u32 {
-        return error.Template;
-    }
-    fn decode(_: *anyopaque, _: std.mem.Allocator, _: []const u32) std.mem.Allocator.Error![]u8 {
-        return error.OutOfMemory;
-    }
-    fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
-        return null;
-    }
-    fn tokenString(_: *anyopaque, _: std.mem.Allocator, _: u32) std.mem.Allocator.Error![]u8 {
-        return error.OutOfMemory;
-    }
-    fn vocabSize(_: *anyopaque) u32 {
-        return 0;
-    }
-    fn eosIds(_: *anyopaque) []const u32 {
-        return &.{};
-    }
-    fn render(_: *anyopaque, _: std.mem.Allocator, _: json.Value, _: model_text.RenderOptions, problem: *[]const u8) model_text.Error!model_text.Rendered {
-        problem.* = "this model does not support text generation";
-        return error.Template;
-    }
-    fn templateSource(_: *anyopaque) []const u8 {
-        return "";
-    }
-};
-
-/// HfText.load with every failure named in `problem`; a ``"woof"`` checkpoint has no tokenizer at all.
-fn loadText(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, template: ?[]const u8, mt: []const u8, pa: std.mem.Allocator, problem: *[]const u8) !LoadedText {
-    if (std.mem.eql(u8, mt, "woof")) return .{ .none = .{} };
+/// HfText.load with every failure named in `problem`, so main tells the text's failure from the engine's.
+fn loadText(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, template: ?[]const u8, pa: std.mem.Allocator, problem: *[]const u8) !*hf_text.HfText {
     const timing = @import("core").startup_receipt.span(.tokenizer);
     defer timing.end();
-    const hf = hf_text.HfText.load(gpa, io, dir, template, pa, problem) catch |e| {
+    return hf_text.HfText.load(gpa, io, dir, template, pa, problem) catch |e| {
         if (problem.len == 0) problem.* = @errorName(e);
         return e;
     };
-    return .{ .hf = hf };
 }
 
 fn fail(message: []const u8) u8 {
@@ -347,22 +345,20 @@ fn fail(message: []const u8) u8 {
 }
 
 fn modelType(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const u8) ![]const u8 {
-    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse {
-        // Woof's HF download ships no config.json: its weights file names the family.
-        if (@import("checkpoint_config").hasFile(io, dir, "woof_int8.npz")) return "woof";
-        // a ZONOS3 release without config.json
-        if (@import("zonos_request").release.present(io, dir)) return "zonos3";
-        return "unknown";
-    };
+    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse
+        return if (@import("zonos_request").release.present(io, dir)) "zonos3" else "unknown"; // a release without config.json
     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
     if (doc != .object) return "unknown";
     const t = doc.object.get("model_type") orelse return "unknown";
-    return if (t == .string) @import("checkpoint_config").servedType(t.string) else "unknown";
+    return if (t == .string) @import("checkpoint_config").canonicalModelType(t.string) else "unknown";
 }
 
 /// The family's defaults, generation_config.json's sampling, then the serve flags (family_sampling.resolve).
 fn sampling(a: std.mem.Allocator, io: std.Io, dir: []const u8, args: cli.Args, model_type: []const u8) !?json.Value {
-    return @import("family_sampling.zig").resolve(a, model_type, try generationConfig(a, io, dir), samplingFlags(args));
+    const family = @import("family_sampling.zig");
+    const config = try generationConfig(a, io, dir);
+    if (args.instruct_sampling == null) if (try family.requestOnlyRepetitionNote(a, config)) |note| log.line("{s}", .{note});
+    return family.resolve(a, model_type, config, samplingFlags(args));
 }
 
 /// --instruct-sampling's set for sampled chats with thinking off (family_sampling.startup), or ``problem``.
@@ -384,3 +380,14 @@ fn samplingFlags(args: cli.Args) @import("family_sampling.zig").Flags {
 }
 
 const Closer = @import("idle_unload_closer.zig").Closer;
+
+/// What the router reads through ``tensorfold models`` and ``tensorfold info``, from the checkpoint commands.
+const RouterCheckpoints = struct {
+    fn repos(a: std.mem.Allocator, io: std.Io, env: ?*const std.process.Environ.Map) anyerror![]const []const u8 {
+        return checkpoint_cli.cachedRepos(a, io, env);
+    }
+    fn memory(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?@import("router/catalog.zig").Memory {
+        const m = checkpoint_cli.memory(a, io, dir) orelse return null;
+        return .{ .floor = m.floor, .weights = m.weights };
+    }
+};

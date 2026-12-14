@@ -20,8 +20,8 @@ const Holds = struct {
     }
 };
 
-/// A routed-expert layer's stored format, read from its tensors: ModelOpt NVFP4 (groups of 16) or MXFP8 (groups of 32).
-pub const Precision = enum { nvfp4, mxfp8 };
+/// A routed-expert layer's stored format; EXL3, TFQ3 TFPW, and TFQ5 TFP5 tensors are validated by their readers.
+pub const Precision = enum { nvfp4, mxfp8, exl3, tfq3, tfq5 };
 
 pub const Kind = enum { local, global };
 

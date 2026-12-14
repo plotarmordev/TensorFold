@@ -8,6 +8,9 @@ const Policy = @import("../policy.zig").Policy;
 const Identity = agree_.Identity;
 const Field = agree_.Field;
 const Fault = agree_.Fault;
+const auth = @import("sys").rank_auth;
+const Seal = auth.seal.Seal;
+const seal_allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.page_allocator;
 
 pub const Error = error{
     SocketFailed,
@@ -16,7 +19,7 @@ pub const Error = error{
     LinkClosed,
     BadRank,
     RanksDiffer,
-} || std.mem.Allocator.Error;
+} || auth.Error || std.mem.Allocator.Error;
 
 pub const max_world = 16;
 
@@ -26,6 +29,9 @@ const layout: u32 = 2;
 
 /// Milliseconds rank 0 keeps telling late ranks that the group was refused before it gives up on them.
 const linger_ms = 5000;
+
+/// Milliseconds a rank waits for rank 0's side of the key proof: rank 0 may be busy with other connections.
+const proof_ms = 600_000;
 
 /// What a rank says when it joins: its place, its GPU and RCCL, and what it runs.
 pub const Hello = extern struct {
@@ -39,7 +45,7 @@ pub const Hello = extern struct {
 };
 
 /// Rank 0's answer to a hello: `field` 0 when the group formed, else the differing field + 1 and its rank.
-const Answer = extern struct { magic: u32 = magic, field: u32 = 0, rank: u32 = 0, pad: u32 = 0 };
+pub const Answer = extern struct { magic: u32 = magic, field: u32 = 0, rank: u32 = 0, pad: u32 = 0 };
 
 /// The first field where `h` differs from rank 0's `lead`, given the ranks already `taken`; null when it may join.
 pub fn differs(lead: Hello, h: Hello, taken: []const bool) ?Field {
@@ -59,8 +65,10 @@ pub const Link = struct {
     world: usize,
     /// Rank 0: the follower of rank r + 1 at index r. A follower: rank 0's socket at index 0.
     fds: [max_world - 1]posix.socket_t = undefined,
+    /// Each socket's seal in a keyed group: every byte after the key proof crosses in its records. Null with no key.
+    seals: [max_world - 1]?*Seal = undefined,
 
-    /// Rank 0 listens on `host:port`, answers once every hello matches its own; `fault` names a rank that does not.
+    /// Rank 0 listens on `host:port`, answers once every proven hello matches its own; `fault` names one that does not.
     pub fn open(
         io: std.Io,
         host: []const u8,
@@ -69,6 +77,22 @@ pub const Link = struct {
         hello: Hello,
         policy: [Policy.word_count]u32,
         fault: *Fault,
+        secret: *const auth.Secret,
+    ) Error!struct { Link, rccl.UniqueId, [Policy.word_count]u32 } {
+        return openWithBudget(io, host, port, id, hello, policy, fault, secret, proof_ms);
+    }
+
+    /// `open` with a shorter formation budget for host tests; production keeps `proof_ms`.
+    pub fn openWithBudget(
+        io: std.Io,
+        host: []const u8,
+        port: u16,
+        id: rccl.UniqueId,
+        hello: Hello,
+        policy: [Policy.word_count]u32,
+        fault: *Fault,
+        secret: *const auth.Secret,
+        formation_ms: u64,
     ) Error!struct { Link, rccl.UniqueId, [Policy.word_count]u32 } {
         const rank = hello.rank;
         const world = hello.world;
@@ -78,11 +102,12 @@ pub const Link = struct {
         var addr: posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.readInt(u32, &ip.ip4.bytes, .little) };
         var link: Link = .{ .rank = rank, .world = world };
         if (rank == 0) {
-            try link.lead(&addr, hello, fault);
-            for (link.fds[0 .. world - 1]) |fd| {
-                try writeAll(fd, std.mem.asBytes(&Answer{}));
-                try writeAll(fd, std.mem.asBytes(&id));
-                try writeAll(fd, std.mem.sliceAsBytes(&policy));
+            try link.lead(&addr, hello, fault, secret, formation_ms);
+            errdefer link.close();
+            for (0..world - 1) |i| {
+                try link.peer(i).write(std.mem.asBytes(&Answer{}));
+                try link.peer(i).write(std.mem.asBytes(&id));
+                try link.peer(i).write(std.mem.sliceAsBytes(&policy));
             }
             return .{ link, id, policy };
         }
@@ -98,9 +123,13 @@ pub const Link = struct {
             std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
         }
         errdefer _ = posix.system.close(link.fds[0]);
-        try writeAll(link.fds[0], std.mem.asBytes(&hello));
+        const session = try auth.connect(link.fds[0], secret, .rocm, rank, world, proof_ms);
+        const lead_ = try Peer.init(link.fds[0], &session, true, secret.keyed);
+        errdefer if (lead_.seal) |s| seal_allocator.destroy(s);
+        link.seals[0] = lead_.seal;
+        try lead_.write(std.mem.asBytes(&hello));
         var answer: Answer = undefined;
-        try readAll(link.fds[0], std.mem.asBytes(&answer));
+        try lead_.read(std.mem.asBytes(&answer), null);
         if (answer.magic != magic) {
             fault.* = .{ .field = .layout, .rank = 0 };
             return error.RanksDiffer;
@@ -114,14 +143,14 @@ pub const Link = struct {
             return error.RanksDiffer;
         }
         var got: rccl.UniqueId = undefined;
-        try readAll(link.fds[0], std.mem.asBytes(&got));
+        try lead_.read(std.mem.asBytes(&got), null);
         var theirs: [Policy.word_count]u32 = undefined;
-        try readAll(link.fds[0], std.mem.sliceAsBytes(&theirs));
+        try lead_.read(std.mem.sliceAsBytes(&theirs), null);
         return .{ link, got, theirs };
     }
 
     /// Rank 0 takes every hello; at the first that differs, every rank in (and any arriving soon after) is told.
-    fn lead(l: *Link, addr: *posix.sockaddr.in, hello: Hello, fault: *Fault) Error!void {
+    fn lead(l: *Link, addr: *posix.sockaddr.in, hello: Hello, fault: *Fault, secret: *const auth.Secret, formation_ms: u64) Error!void {
         const server = try socket();
         defer _ = posix.system.close(server);
         const one: c_int = 1;
@@ -137,25 +166,58 @@ pub const Link = struct {
             @sizeOf(posix.sockaddr.in),
         )) != .SUCCESS) return error.BindFailed;
         if (posix.errno(posix.system.listen(server, 16)) != .SUCCESS) return error.BindFailed;
+        const formation_until = auth.nowMs() +| formation_ms;
         var taken: [max_world]bool = @splat(false);
         taken[0] = true;
+        errdefer for (1..l.world) |r| {
+            if (taken[r]) l.peer(r - 1).deinit();
+        };
         var refused: ?Fault = null;
         var arrived: usize = 0;
-        while (arrived < l.world - 1) : (arrived += 1) {
-            const fd = (try accept(server, if (refused == null) -1 else linger_ms)) orelse break;
+        var linger_until: u64 = 0;
+        while (arrived < l.world - 1) {
+            const left = formation_until -| auth.nowMs();
+            if (left == 0) {
+                if (refused != null) break;
+                return error.LinkClosed;
+            }
+            const wait: i32 = @intCast(@min(left, if (refused == null) @as(u64, std.math.maxInt(i32)) else @min(linger_until -| auth.nowMs(), linger_ms)));
+            const maybe_fd = try accept(server, wait);
+            if (maybe_fd == null) {
+                if (refused != null) break;
+                return error.LinkClosed;
+            }
+            const fd = maybe_fd.?;
+            // a connection that proves no key takes no place and hears no answer: it is closed and the wait goes on
+            const who = auth.accept(fd, secret, &.{.rocm}, formation_until -| auth.nowMs()) catch |e| {
+                var at: [64]u8 = undefined;
+                std.log.warn("hip: a connection from {s} to the ranks' link proved no key and is ignored: {s}", .{ auth.peerText(fd, &at), auth.explain(e) orelse @errorName(e) });
+                _ = posix.system.close(fd);
+                continue;
+            };
+            const from = Peer.init(fd, &who.session, false, secret.keyed) catch {
+                _ = posix.system.close(fd);
+                continue;
+            };
+            arrived += 1;
             var h = std.mem.zeroes(Hello);
-            const field = if (readHello(fd, &h)) |_| differs(hello, h, &taken) else |_| Field.layout;
+            const field = if (readHello(from, &h, formation_until)) |_| (if (h.rank != who.rank or h.world != who.world) Field.rank else differs(hello, h, &taken)) else |_| Field.layout;
             if (refused == null) {
                 if (field) |f| {
                     refused = .{ .field = f, .rank = h.rank };
-                    for (1..l.world) |r| if (taken[r]) tell(l.fds[r - 1], refused.?);
+                    linger_until = auth.nowMs() + linger_ms;
+                    for (1..l.world) |r| {
+                        if (taken[r]) tell(l.peer(r - 1), refused.?);
+                        taken[r] = false;
+                    }
                 } else {
                     taken[h.rank] = true;
                     l.fds[h.rank - 1] = fd;
+                    l.seals[h.rank - 1] = from.seal;
                     continue;
                 }
             }
-            tell(fd, refused.?);
+            tell(from, refused.?);
         }
         if (refused) |f| {
             fault.* = f;
@@ -165,58 +227,138 @@ pub const Link = struct {
 
     pub fn close(l: *Link) void {
         const n = if (l.rank == 0) l.world - 1 else 1;
-        for (l.fds[0..n]) |fd| _ = posix.system.close(fd);
+        for (0..n) |i| l.peer(i).deinit();
+    }
+
+    fn peer(l: *const Link, i: usize) Peer {
+        return .{ .fd = l.fds[i], .seal = l.seals[i] };
     }
 
     /// Rank 0: `words` to every follower, behind their count.
     pub fn send(l: *const Link, words: []const u32) Error!void {
         const n: u32 = @intCast(words.len);
-        for (l.fds[0 .. l.world - 1]) |fd| {
-            try writeAll(fd, std.mem.asBytes(&n));
-            try writeAll(fd, std.mem.sliceAsBytes(words));
+        for (0..l.world - 1) |i| {
+            try l.peer(i).write(std.mem.asBytes(&n));
+            try l.peer(i).write(std.mem.sliceAsBytes(words));
         }
     }
 
     /// A follower: rank 0's next message, appended to `out` (cleared first).
     pub fn recv(l: *const Link, gpa: std.mem.Allocator, out: *std.ArrayList(u32)) Error!void {
         var n: u32 = undefined;
-        try readAll(l.fds[0], std.mem.asBytes(&n));
+        try l.peer(0).read(std.mem.asBytes(&n), null);
         out.clearRetainingCapacity();
         try out.resize(gpa, n);
-        try readAll(l.fds[0], std.mem.sliceAsBytes(out.items));
+        try l.peer(0).read(std.mem.sliceAsBytes(out.items), null);
     }
 
     /// A startup step: each follower's outcome to rank 0, rank 0's verdict to all; a rank whose link closed refuses.
     pub fn agree(l: *const Link, mine: agree_.Step, how: agree_.How) Error!agree_.Verdict {
         if (l.rank != 0) {
-            try writeAll(l.fds[0], std.mem.asBytes(&mine));
+            try l.peer(0).write(std.mem.asBytes(&mine));
             var v: agree_.Verdict = undefined;
-            try readAll(l.fds[0], std.mem.asBytes(&v));
+            try l.peer(0).read(std.mem.asBytes(&v), null);
             return v;
         }
         var steps: [max_world]agree_.Step = undefined;
         steps[0] = mine;
-        for (1..l.world) |r| readAll(l.fds[r - 1], std.mem.asBytes(&steps[r])) catch {
+        for (1..l.world) |r| l.peer(r - 1).read(std.mem.asBytes(&steps[r]), null) catch {
             steps[r] = .refuse("its link to rank 0 closed");
         };
         const v = agree_.combine(steps[0..l.world], how);
-        for (l.fds[0 .. l.world - 1]) |fd| writeAll(fd, std.mem.asBytes(&v)) catch {};
+        for (0..l.world - 1) |i| l.peer(i).write(std.mem.asBytes(&v)) catch {};
         return v;
     }
 };
 
-/// A rank's hello, its layout checked before the rest is read.
-fn readHello(fd: posix.socket_t, h: *Hello) Error!void {
+/// One proven connection: in a keyed group every byte on it crosses in its seal's records.
+const Peer = struct {
+    fd: posix.socket_t,
+    /// Null with no key: the proof's session key is then public, so the bytes cross as they did before seals.
+    seal: ?*Seal,
+
+    /// The seal is kept off the stack: a link's sockets outlive the call that opens them.
+    fn init(fd: posix.socket_t, session: *const auth.Key, connector: bool, keyed: bool) Error!Peer {
+        if (!keyed) return .{ .fd = fd, .seal = null };
+        const seal = try seal_allocator.create(Seal);
+        seal.* = .init(session, connector);
+        return .{ .fd = fd, .seal = seal };
+    }
+
+    fn deinit(p: Peer) void {
+        if (p.seal) |s| seal_allocator.destroy(s);
+        _ = posix.system.close(p.fd);
+    }
+
+    fn write(p: Peer, bytes: []const u8) Error!void {
+        const s = p.seal orelse return writeAll(p.fd, bytes);
+        var wire: [auth.seal.max_record]u8 = undefined;
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const n = @min(bytes.len - at, auth.seal.max_plain);
+            try writeAll(p.fd, wire[0..s.seal(bytes[at..][0..n], &wire)]);
+            at += n;
+        }
+    }
+
+    /// Fills `bytes`; each wait ends at `until` (auth.nowMs's clock) when one is given.
+    fn read(p: Peer, bytes: []u8, until: ?u64) Error!void {
+        const s = p.seal orelse return fill(p.fd, bytes, until);
+        var at = s.take(bytes);
+        while (at < bytes.len) {
+            var head: [auth.seal.head_len]u8 = undefined;
+            try fill(p.fd, &head, until);
+            var body: [auth.seal.max_plain + auth.seal.tag_len]u8 = undefined;
+            const n = Seal.bodyLen(&head) catch return unsealed();
+            try fill(p.fd, body[0..n], until);
+            s.open(&head, body[0..n]) catch return unsealed();
+            at += s.take(bytes[at..]);
+        }
+    }
+};
+
+/// A record that does not open ends the link: something between the ranks changed it, or sent it.
+fn unsealed() Error {
+    std.log.warn("hip: a frame on the ranks' link did not open under the group's key, so the link is closed", .{});
+    return error.LinkClosed;
+}
+
+fn fill(fd: posix.socket_t, bytes: []u8, until: ?u64) Error!void {
+    return if (until) |end| readBefore(fd, bytes, end) else readAll(fd, bytes);
+}
+
+/// A proven rank's hello, its layout checked before the rest is read; a rank that stalls is not waited on.
+fn readHello(from: Peer, h: *Hello, formation_until: u64) Error!void {
+    const until = @min(auth.nowMs() +| auth.budget_ms, formation_until);
     const bytes = std.mem.asBytes(h);
-    try readAll(fd, bytes[0..8]);
+    try from.read(bytes[0..8], until);
     if (h.magic != magic or h.layout != layout) return;
-    try readAll(fd, bytes[8..]);
+    try from.read(bytes[8..], until);
+}
+
+/// Fills `bytes` before `until` (auth.nowMs's clock); a peer that sends too little in time counts as gone.
+fn readBefore(fd: posix.socket_t, bytes: []u8, until: u64) Error!void {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const left = until -| auth.nowMs();
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (left == 0 or (posix.poll(&fds, @intCast(left)) catch 0) == 0) return error.LinkClosed;
+        const rc = posix.system.read(fd, bytes[at..].ptr, bytes.len - at);
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.LinkClosed;
+                at += @intCast(rc);
+            },
+            .INTR => {},
+            else => return error.LinkClosed,
+        }
+    }
 }
 
 /// Tells a rank that the group was refused, and why; it may already be gone.
-fn tell(fd: posix.socket_t, f: Fault) void {
-    writeAll(fd, std.mem.asBytes(&Answer{ .field = @backingInt(f.field) + 1, .rank = f.rank })) catch {};
-    _ = posix.system.close(fd);
+fn tell(to: Peer, f: Fault) void {
+    to.write(std.mem.asBytes(&Answer{ .field = @backingInt(f.field) + 1, .rank = f.rank })) catch {};
+    to.deinit();
 }
 
 /// The next rank to connect, or null when none came within `ms` (negative: wait for one).

@@ -16,7 +16,7 @@ pub fn capture(e: *Engine, prompt: []const u32, path: []const u8) !void {
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const n: u32 = @intCast(@min(prompt.len, st.max_rows));
-    e.sync();
+    try e.sync();
     e.s.reset();
     @memcpy(Engine.u32s(e.prompt_ids, n), prompt[0..n]);
     const plane = @as(usize, n) * c.hidden * 2;
@@ -24,9 +24,9 @@ pub fn capture(e: *Engine, prompt: []const u32, path: []const u8) !void {
     const dump = try e.arena.buffer(bytes);
     var x = e.ctx();
     x.dump = dump;
-    const b = e.begin();
-    fwd.backbone(&x, b.enc, e.prompt_ids, n, 0);
-    fwd.head(&x, b.enc, e.sc.hidden, dump.at(x.dump_at), e.sc.picks, n);
+    var b = e.begin();
+    fwd.backbone(&x, &b, e.prompt_ids, n, 0);
+    fwd.head(&x, &b, e.sc.hidden, dump.at(x.dump_at), e.sc.picks, n);
     try e.finish(b.cb, b.enc);
     fwd.flipKda(&x);
     const file = platform.c.fopen(try std.fmt.allocPrintSentinel(e.gpa, "{s}", .{path}, 0), "wb") orelse return error.OpenFailed;
@@ -43,7 +43,7 @@ pub fn trace(e: *Engine, prompt: []const u32, reply: []const u32, steps: usize, 
     const P: u32 = @intCast(prompt.len);
     const total: u32 = P + @as(u32, @intCast(@min(steps, reply.len)));
     if (total + 1 > e.s.cap) return error.ContextFull;
-    e.sync();
+    try e.sync();
     e.s.reset();
     @memcpy(Engine.u32s(e.prompt_ids, P), prompt);
     @memcpy(Engine.u32s(e.prompt_ids.at(@as(usize, P) * 4), total - P), reply[0 .. total - P]);
@@ -58,9 +58,9 @@ pub fn trace(e: *Engine, prompt: []const u32, reply: []const u32, steps: usize, 
         const n: u32 = if (at < P) @min(st.max_rows, P - at) else 1;
         x.dump = dump;
         x.dump_at = 0;
-        const b = e.begin();
-        fwd.backbone(&x, b.enc, e.prompt_ids.at(@as(usize, at) * 4), n, at);
-        fwd.head(&x, b.enc, e.sc.hidden, dump.at(x.dump_at), e.sc.picks, n);
+        var b = e.begin();
+        fwd.backbone(&x, &b, e.prompt_ids.at(@as(usize, at) * 4), n, at);
+        fwd.head(&x, &b, e.sc.hidden, dump.at(x.dump_at), e.sc.picks, n);
         try e.finish(b.cb, b.enc);
         fwd.flipKda(&x);
         const bytes = x.dump_at + @as(usize, n) * c.vocab * 2;
@@ -79,7 +79,7 @@ pub fn forced(e: *Engine, prompt: []const u32, reply: []const u32) !struct { sam
     if (reply.len == 0) return .{ .same = 0, .first = null };
     const total: u32 = P + @as(u32, @intCast(reply.len - 1));
     if (total + 1 > e.s.cap) return error.ContextFull;
-    e.sync();
+    try e.sync();
     e.s.reset();
     @memcpy(Engine.u32s(e.prompt_ids, P), prompt);
     @memcpy(Engine.u32s(e.prompt_ids.at(@as(usize, P) * 4), total - P), reply[0 .. total - P]);
@@ -89,9 +89,9 @@ pub fn forced(e: *Engine, prompt: []const u32, reply: []const u32) !struct { sam
     var first: ?usize = null;
     while (at < total) {
         const n: u32 = if (at < P) @min(st.max_rows, P - at) else 1;
-        const b = e.begin();
-        fwd.backbone(&x, b.enc, e.prompt_ids.at(@as(usize, at) * 4), n, at);
-        fwd.head(&x, b.enc, e.sc.hidden.at(@as(usize, n - 1) * c.hidden * 2), e.sc.logits, e.sc.picks, 1);
+        var b = e.begin();
+        fwd.backbone(&x, &b, e.prompt_ids.at(@as(usize, at) * 4), n, at);
+        fwd.head(&x, &b, e.sc.hidden.at(@as(usize, n - 1) * c.hidden * 2), e.sc.logits, e.sc.picks, 1);
         try e.finish(b.cb, b.enc);
         fwd.flipKda(&x);
         at += n;
@@ -117,7 +117,7 @@ fn profileRows(e: *Engine, d: u32, R: u32, reps: usize, only: bool, parts: bool)
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     if (e.s.pos + R + 1 > e.s.cap) return error.ContextFull;
-    e.sync();
+    try e.sync();
     const ids = Engine.u32s(e.sc.ids, R);
     for (ids, 0..) |*t, i| t.* = @intCast(1000 + 37 * i);
     const n_class = if (parts) fwd.Part.names.len else fwd.Class.names.len;
@@ -136,13 +136,13 @@ fn profileRows(e: *Engine, d: u32, R: u32, reps: usize, only: bool, parts: bool)
         const m = if (mask == 0xffff_ffff) all else if (only and mask != 0) all & ~mask else mask;
         if (parts) x.pskip = m else x.skip = m;
         for (0..reps + 1) |rep| {
-            const b = e.begin();
+            var b = e.begin();
             if (d > 0 and x.skip & fwd.Class.mtp == 0) {
-                mtp.run(&x, b.enc, e.sc.hidden, e.sc.picks, R, e.s.mtp_pos, e.sc.ids.at(4));
-                for (1..d) |j| mtp.chain(&x, b.enc, if (j == 1) e.sc.m_x.at(@as(usize, R - 1) * D * 2) else e.sc.m_x, e.sc.ids.at(j * 4), e.s.mtp_pos + R + @as(u32, @intCast(j)) - 1, e.sc.ids.at((j + 1) * 4));
+                mtp.run(&x, &b, e.sc.hidden, e.sc.picks, R, e.s.mtp_pos, e.sc.ids.at(4));
+                for (1..d) |j| mtp.chain(&x, &b, if (j == 1) e.sc.m_x.at(@as(usize, R - 1) * D * 2) else e.sc.m_x, e.sc.ids.at(j * 4), e.s.mtp_pos + R + @as(u32, @intCast(j)) - 1, e.sc.ids.at((j + 1) * 4));
             }
-            fwd.backbone(&x, b.enc, e.sc.ids, R, e.s.pos);
-            fwd.head(&x, b.enc, e.sc.hidden, e.sc.logits, e.sc.picks, R);
+            fwd.backbone(&x, &b, e.sc.ids, R, e.s.pos);
+            fwd.head(&x, &b, e.sc.hidden, e.sc.logits, e.sc.picks, R);
             try e.finish(b.cb, b.enc);
             if (rep > 0) times[rep - 1] = (e.gpu[1] - e.gpu[0]) * 1e3; // the first run warms the class's state
         }
@@ -168,7 +168,7 @@ pub fn checkMatmul(e: *Engine, prompt: []const u32) !void {
     if (!@import("wide.zig").native(a.in_proj)) return error.UnsupportedWidth; // the 4/64 product's comparison only
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    e.sync();
+    try e.sync();
     e.s.reset();
     @memcpy(Engine.u32s(e.prompt_ids, rows), prompt[0..rows]);
     const N = a.in_proj.n;
@@ -203,7 +203,7 @@ pub fn profilePrompt(e: *Engine, prompt: []const u32, reps: usize, only: bool, p
     if (at + rows + 1 > e.s.cap) return error.ContextFull;
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    e.sync();
+    try e.sync();
     @memcpy(Engine.u32s(e.prompt_ids, at + rows), prompt[0 .. at + rows]);
     if (at > 0) e.s.reset();
     var done: u32 = 0;
@@ -211,8 +211,8 @@ pub fn profilePrompt(e: *Engine, prompt: []const u32, reps: usize, only: bool, p
         const n = @min(pr.rows, at - done);
         var x = e.ctx();
         x.sc = &pr.streams;
-        const b = e.begin();
-        prompt_mod.backbone(pr, &x, b.enc, e.prompt_ids.at(@as(usize, done) * 4), n, done);
+        var b = e.begin();
+        prompt_mod.backbone(pr, &x, &b, e.prompt_ids.at(@as(usize, done) * 4), n, done);
         try e.finish(b.cb, b.enc);
         fwd.flipKda(&x);
         done += n;
@@ -252,8 +252,8 @@ const Run = struct {
     fn median(r: Run, x: *fwd.Ctx) !f64 {
         for (0..r.times.len + 1) |rep| {
             if (r.at == 0) r.e.s.reset(); // later chunks keep the caches (each rep reads and writes the same rows)
-            const b = r.e.begin();
-            prompt_mod.backbone(r.pr, x, b.enc, r.e.prompt_ids.at(@as(usize, r.at) * 4), r.rows, r.at);
+            var b = r.e.begin();
+            prompt_mod.backbone(r.pr, x, &b, r.e.prompt_ids.at(@as(usize, r.at) * 4), r.rows, r.at);
             try r.e.finish(b.cb, b.enc);
             if (rep > 0) r.times[rep - 1] = (r.e.gpu[1] - r.e.gpu[0]) * 1e3;
         }
@@ -292,8 +292,8 @@ fn profileTaped(r: Run) !void {
         t.route_mode = .record;
         t.keys_mode = .record;
         if (r.at == 0) e.s.reset();
-        const b = e.begin();
-        prompt_mod.backbone(pr, &x, b.enc, e.prompt_ids.at(@as(usize, r.at) * 4), r.rows, r.at);
+        var b = e.begin();
+        prompt_mod.backbone(pr, &x, &b, e.prompt_ids.at(@as(usize, r.at) * 4), r.rows, r.at);
         try e.finish(b.cb, b.enc);
     }
     var base: f64 = 0;
@@ -327,17 +327,17 @@ pub fn promptNll(e: *Engine, ids: []const u32, rows: u32, out: []f32) !void {
     defer pool.pop();
     const logits = try e.device.buffer(@as(usize, R) * V * 2, mtl.ResourceOptions.shared);
     defer logits.deinit();
-    e.sync();
+    try e.sync();
     e.s.reset();
     @memcpy(Engine.u32s(e.prompt_ids, P), ids);
     var x = e.ctx();
     var at: u32 = 0;
     while (at < P - 1) {
         const n: u32 = @min(R, P - at);
-        const b = e.begin();
+        var b = e.begin();
         var px = x;
         px.sc = &pr.streams;
-        prompt_mod.backbone(pr, &px, b.enc, e.prompt_ids.at(@as(usize, at) * 4), n, at);
+        prompt_mod.backbone(pr, &px, &b, e.prompt_ids.at(@as(usize, at) * 4), n, at);
         fwd.flipKda(&x);
         fwd.qmv(&x, b.enc, x.k.qmv_head, pr.streams.hidden, x.w.head, .{ .buf = logits }, n);
         try e.finish(b.cb, b.enc);

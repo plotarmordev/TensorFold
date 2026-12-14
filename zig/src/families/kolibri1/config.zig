@@ -2,8 +2,21 @@
 const std = @import("std");
 const eos_ids = @import("core").tokenizer.eos;
 const rope_config = @import("rope_config");
+const v11_config = @import("config_v11.zig");
+pub const kolibri11 = v11_config;
 
 pub const max_layers = 64;
+
+/// Kolibri 1.1's `index_*` fields as config.json states them (their meaning: sparse.zig, each rule's source there).
+pub const Index = struct {
+    owners: [max_layers]bool = @splat(false), // `index_layers`
+    topk: usize = 0,
+    local: usize = 0,
+    sink: usize = 0,
+    pool: usize = 0, // `index_pool_size`
+    compression: usize = 0,
+    heads: usize = 0, // `index_num_heads`
+};
 pub const max_eos = 4;
 
 /// Why a check refused the checkpoint, kept for the caller's log line (tests read it instead).
@@ -40,9 +53,25 @@ pub const Config = struct {
     eps: f32,
     eos: [max_eos]u32 = @splat(0),
     eos_count: usize = 0,
+    /// Kolibri 1.1 (`kolibri1_1`, config_v11.zig): dense MLP layers, layers reading another's K and V, a context cap.
+    v11: bool = false,
+    dense: [max_layers]bool = @splat(false), // `mlp_only_layers`: a SwiGLU MLP `dense_width` wide, no router
+    dense_width: usize = 0,
+    kv_from: [max_layers]?u8 = @splat(null), // `kv_source_layers`: reads that layer's cache, no k/v of its own
+    max_context: usize = 0, // 0: none; 1.1: the two-stage indexer's gated range (config_v11.gated_context)
+    index: Index = .{}, // 1.1's indexer fields (`index_*`); sparse.zig turns them into core's policy and roles
 
     pub fn qkvDim(self: Config) usize {
         return (self.heads + 2 * self.kv_heads) * self.head_dim;
+    }
+
+    /// Activation columns a row takes: its routed and shared experts side by side, or a dense layer's MLP if wider.
+    pub fn actWidth(self: Config) usize {
+        var dense: usize = 0;
+        for (self.dense[0..self.layers]) |d| if (d) {
+            dense = self.dense_width;
+        };
+        return @max((self.top_k + 1) * self.moe_width, dense);
     }
 
     pub fn fullCount(self: Config) usize {
@@ -126,8 +155,9 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, why: *Why) !Config 
     defer parsed.deinit();
     const o = parsed.value.object;
     const mt = o.get("model_type") orelse return error.BadConfig;
-    if (mt != .string or !std.mem.eql(u8, mt.string, "kolibri1")) {
-        why.set("model_type {f} is not kolibri1", .{std.json.fmt(mt, .{})});
+    const v11 = mt == .string and std.mem.eql(u8, mt.string, "kolibri1_1");
+    if (mt != .string or !(v11 or std.mem.eql(u8, mt.string, "kolibri1"))) {
+        why.set("model_type {f} is not kolibri1 or kolibri1_1", .{std.json.fmt(mt, .{})});
         return error.NotKolibri1;
     }
     const q = if (o.get("quantization_config")) |v| (if (v == .object) v.object else null) else null;
@@ -136,16 +166,29 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, why: *Why) !Config 
         x.array.items[0] == .integer and x.array.items[0].integer == 128 and
         x.array.items[1] == .integer and x.array.items[1].integer == 128 else false) else false;
     if (!fp8 or !blocks) {
-        why.set("Kolibri-1 on CUDA reads its block-FP8 checkpoint (128 x 128 blocks, fp32 scales)", .{});
+        why.set("Bienenelfe-1 on CUDA reads its block-FP8 checkpoint (128 x 128 blocks, fp32 scales)", .{});
         return error.UnsupportedQuantization;
     }
     if (o.get("vision_config") != null) {
-        why.set("config.json declares a vision tower, and Kolibri-1 on CUDA has no image input yet", .{});
+        why.set("config.json declares a vision tower, and Bienenelfe-1 on CUDA has no image input yet", .{});
         return error.VisionTower;
     }
     if (o.get("norm_topk_prob")) |v| if (v == .bool and v.bool) {
-        why.set("Kolibri-1 routes by unnormalised sigmoid weights; norm_topk_prob is not supported", .{});
+        why.set("Bienenelfe-1 routes by unnormalised sigmoid weights; norm_topk_prob is not supported", .{});
         return error.UnsupportedRouting;
+    };
+    if (o.get("hidden_act")) |v| if (v != .string or !std.mem.eql(u8, v.string, "silu")) {
+        why.set("hidden_act {f}: Bienenelfe-1 on CUDA runs silu-gated MLPs", .{std.json.fmt(v, .{})});
+        return error.UnsupportedActivation;
+    };
+    // "dynamic": activations stay bf16 here (W8A16), where the reference rounds them to FP8 per block as it runs
+    if (q.?.get("activation_scheme")) |v| if (v != .string or !std.mem.eql(u8, v.string, "dynamic")) {
+        why.set("activation_scheme {f}: Bienenelfe-1 on CUDA reads no activation scales (dynamic only)", .{std.json.fmt(v, .{})});
+        return error.UnsupportedQuantization;
+    };
+    if (o.get("use_sliding_window")) |v| if (v != .bool or !v.bool) {
+        why.set("use_sliding_window {f}: Bienenelfe-1 on CUDA keeps its sliding layers' window", .{std.json.fmt(v, .{})});
+        return error.UnsupportedLayer;
     };
     var c = Config{
         .layers = try int(o, "num_hidden_layers", why),
@@ -171,7 +214,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, why: *Why) !Config 
     if (o.get("rope_theta")) |v| c.rope_theta = @floatCast(try number(v));
     if (rope_config.pick(rope, o, "rope_theta", .params)) |t| c.rope_theta = @floatCast(try number(t));
     if (rope_config.scaled(o, rope)) |key| {
-        why.set("config.json's {s} asks for scaled RoPE (YaRN); Kolibri-1 runs plain RoPE", .{key});
+        why.set("config.json's {s} asks for scaled RoPE (YaRN); Bienenelfe-1 runs plain RoPE", .{key});
         return error.UnsupportedRope;
     }
     const types = o.get("layer_types") orelse {
@@ -184,13 +227,20 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8, why: *Why) !Config 
     }
     for (types.array.items, 0..) |t, i| {
         if (t != .string) return error.BadConfig;
-        if (std.mem.eql(u8, t.string, "full_attention")) {
+        if (std.mem.eql(u8, t.string, if (v11) "indexed_attention" else "full_attention")) {
             c.full[i] = true;
         } else if (!std.mem.eql(u8, t.string, "sliding_attention")) {
-            why.set("layer {d} is {s}; Kolibri-1 has full_attention and sliding_attention layers", .{ i, t.string });
+            why.set("layer {d} is {s}; {s} has {s} and sliding_attention layers", .{ i, t.string, mt.string, if (v11) "indexed_attention" else "full_attention" });
             return error.UnsupportedLayer;
         }
     }
+    if (v11) try v11_config.extend(&c, o, why) else if (o.get("kv_source_layers") != null or o.get("mlp_only_layers") != null) {
+        why.set("kv_source_layers and mlp_only_layers belong to kolibri1_1; this config says kolibri1", .{});
+        return error.BadConfig;
+    } else for (o.keys()) |key| if (std.mem.startsWith(u8, key, "index_")) {
+        why.set("{s} belongs to kolibri1_1's indexed layers; this config says kolibri1", .{key});
+        return error.BadConfig;
+    };
     const ids = try eos_ids.resolve(allocator, parsed.value, .null, c.vocab);
     defer allocator.free(ids);
     try setEos(&c, ids);
@@ -262,7 +312,7 @@ test "parse the pinned config, its shapes and end tokens" {
     try std.testing.expect(c.isEos(127901));
 }
 
-test "refusals: not kolibri1, other quantization, normalised routing, other layer kinds, too many layers" {
+test "refusals: not kolibri1, other quantization or activations, normalised routing, other layer kinds, too many layers" {
     const not = try replaced("\"model_type\": \"kolibri1\"", "\"model_type\": \"qwen3_moe\"");
     defer std.testing.allocator.free(not);
     try refused(not, error.NotKolibri1, "kolibri1");
@@ -275,6 +325,19 @@ test "refusals: not kolibri1, other quantization, normalised routing, other laye
     const norm = try replaced("\"norm_topk_prob\": false", "\"norm_topk_prob\": true");
     defer std.testing.allocator.free(norm);
     try refused(norm, error.UnsupportedRouting, "norm_topk_prob");
+    const act = try replaced("\"norm_topk_prob\": false", "\"norm_topk_prob\": false, \"hidden_act\": \"gelu\"");
+    defer std.testing.allocator.free(act);
+    try refused(act, error.UnsupportedActivation, "hidden_act \"gelu\"");
+    const static = try replaced("\"activation_scheme\": \"dynamic\"", "\"activation_scheme\": \"static\"");
+    defer std.testing.allocator.free(static);
+    try refused(static, error.UnsupportedQuantization, "activation_scheme \"static\"");
+    const nowin = try replaced("\"sliding_window\": 513", "\"sliding_window\": 513, \"use_sliding_window\": false");
+    defer std.testing.allocator.free(nowin);
+    try refused(nowin, error.UnsupportedLayer, "use_sliding_window false");
+    const silu = try replaced("\"sliding_window\": 513", "\"sliding_window\": 513, \"use_sliding_window\": true, \"hidden_act\": \"silu\"");
+    defer std.testing.allocator.free(silu);
+    var why: Why = .{};
+    _ = try parse(std.testing.allocator, silu, &why); // the checkpoints' own values load
     const layer = try replaced("\"full_attention\"]", "\"linear_attention\"]");
     defer std.testing.allocator.free(layer);
     try refused(layer, error.UnsupportedLayer, "linear_attention");

@@ -9,27 +9,45 @@ const t = std.testing;
 const Name = struct { name: [:0]const u8, default: bool = false };
 const switches = [_]Name{
     .{ .name = "TF_GLM_KEEP_SEQS" },
+    .{ .name = "TF_GLM_STARTUP_WARMUP" },
+    .{ .name = "TF_GLM_KEPT_SLOT", .default = true },
     .{ .name = "TF_GLM_HOST_CACHE" },
     .{ .name = "TF_GLM_VISION_HOST" },
     .{ .name = "TF_GLM_VISION_FUSED" },
     .{ .name = "TF_GLM_PROF" },
     .{ .name = "TF_GLM_LINK_WAIT" },
+    .{ .name = "TF_GLM_METAL_EARLY_DRAFT" },
+    .{ .name = "TF_GLM_COPY_SHARE" },
+    .{ .name = "TF_GLM_PREFILL_OVERLAP" },
     .{ .name = "TF_GLM_PDL", .default = true },
     .{ .name = "TF_GLM_PROMPT_STEPS", .default = true },
     .{ .name = "TF_GLM_SHARED", .default = true },
     .{ .name = "TF_GLM_DSEL", .default = true },
+    .{ .name = "TF_GLM_GRAPHS" },
+    .{ .name = "TF_GLM_INDEX_SHARE" },
+    .{ .name = "TF_GLM_INDEX_NAN" },
     .{ .name = "TF_GLM_DSCORES", .default = true },
+    .{ .name = "TF_GLM_GATHER_POST", .default = true },
+    .{ .name = "TF_GLM_SHARED_EXPERT", .default = true },
     .{ .name = "TF_GLM_MOE_DIRECT" },
+    .{ .name = "TF_GLM_DFLASH2_ONE_SYNC" },
     .{ .name = "TF_GLM_WIDE_EXPERT_TILE" },
+    .{ .name = "TF_GLM_PRICED_WINDOWS" },
+    .{ .name = "TF_GLM_MTP_CHAIN" },
+    .{ .name = "TF_GLM_DSA_COLUMNS" },
 };
-const counts = [_][:0]const u8{"TF_GLM_DFLASH2_LOG"};
+const counts = [_][:0]const u8{ "TF_GLM_DFLASH2_LOG", "TF_GLM_DFLASH_MAX_CTX" };
 const reals = [_][:0]const u8{"TF_GLM_DRAFT_CONFIDENCE"};
+/// The drafter's opt-in knobs: a weight from 0, a signed weight, a temperature above 0 and a table of chain cuts.
+const draft_knobs = [_][:0]const u8{ "TF_GLM_DRAFT_NOISE", "TF_GLM_DRAFT_EDGE", "TF_GLM_DRAFT_BETA", "TF_GLM_DRAFT_CUTS" };
 /// The rank variables, aliases of --rank and --tp (fabric/mesh/launch.zig reads them).
 const ranks = [_][:0]const u8{ "TF_GLM_RANK", "TF_GLM_WORLD" };
 /// The window GLM may serve past config.json's: GLM's raisedCeiling reads it at the open, after these rows' check.
 const windows = [_][:0]const u8{"TF_GLM_CONTEXT_CEILING"};
 const words = [_][:0]const u8{"TF_GLM_EXPERT_FORM"};
-const added = [_][:0]const u8{ "TF_GLM_INDEX_CUDA", "TF_GLM_INDEX_SPLIT", "TF_GLM_KV_HOST_GIB" };
+const added = [_][:0]const u8{ "TF_GLM_INDEX_CUDA", "TF_GLM_INDEX_SPLIT", "TF_GLM_KV_HOST_GIB", "TF_GLM_PREFILL_TRACE" };
+/// The per-rank KV split switch (its own word list, beside the expert form).
+const splits = [_][:0]const u8{"TF_GLM_KV_SPLIT"};
 
 /// The row by name without `rule`, so a missing row fails an assertion instead of panicking.
 fn row(name: []const u8) !e.Rule {
@@ -66,16 +84,18 @@ test "GLM strict env: every GLM reader's name is a glm row, and the glm scope ho
     for (switches) |s| try t.expectEqual(e.Kind.flag, (try row(s.name)).kind);
     for (counts) |name| try t.expectEqual(e.Kind.u64, (try row(name)).kind);
     for (reals) |name| try t.expectEqual(e.Kind.real, (try row(name)).kind);
+    for ([_]e.Kind{ .real, .signed_real, .positive_real, .pairs }, draft_knobs) |kind, name| try t.expectEqual(kind, (try row(name)).kind);
     for (windows) |name| try t.expectEqual(e.Kind.u64, (try row(name)).kind);
     for (words) |name| try t.expectEqual(e.Kind.word, (try row(name)).kind);
     for (added) |name| try t.expect((try row(name)).kind != .flag);
     for (ranks) |name| try t.expectEqual(e.Kind.u32, (try row(name)).kind);
+    for (splits) |name| try t.expectEqual(e.Kind.word, (try row(name)).kind);
     var n: usize = 0;
     for (e.rules) |r| if (r.scope == .glm) {
         try t.expect(std.mem.startsWith(u8, r.name, "TF_GLM_"));
         n += 1;
     };
-    try t.expectEqual(switches.len + counts.len + reals.len + windows.len + words.len + added.len + ranks.len, n);
+    try t.expectEqual(switches.len + counts.len + reals.len + draft_knobs.len + windows.len + words.len + splits.len + added.len + ranks.len, n);
 }
 test "GLM strict env: INDEX_SPLIT accepts the 32K local-indexer opt-in and refuses malformed positions" {
     const name = "TF_GLM_INDEX_SPLIT";
@@ -134,6 +154,7 @@ test "GLM strict env: the actual readers and the open's check keep defaults, 0 a
         .{ .name = "TF_GLM_VISION_FUSED", .read = @import("cuda_vision_attn.zig").wanted },
         .{ .name = "TF_GLM_PROF", .read = @import("cuda_prof.zig").Prof.wanted },
         .{ .name = "TF_GLM_WIDE_EXPERT_TILE", .read = @import("cuda_experts.zig").wideExpertTile },
+        .{ .name = "TF_GLM_PRICED_WINDOWS", .read = @import("cuda_lane_costs.zig").pricedWindows },
     };
     const startup = @import("cuda_env.zig").startup;
     for (cases) |c| {
@@ -179,6 +200,45 @@ test "GLM strict env: the DFlash2 cut is a finite chance from 0 to 1, read as a 
     try t.expectError(error.InvalidEnvironment, @import("cuda_env.zig").startup());
 }
 
+test "GLM strict env: the draft knobs take their accepted forms, refuse the rest by name, and keep their defaults unset" {
+    const dd = @import("dflash_draw.zig");
+    // NOISE: a finite weight of at least 0 (no cap); EDGE: any finite number; BETA: finite above 0
+    for ([_][]const u8{ "0", "1", "0.5", "2.5", "1e300" }) |raw| try check("TF_GLM_DRAFT_NOISE", raw, true);
+    for ([_][]const u8{ "-0.1", "-1", "nan", "inf", "-inf", "1e999", "text", " 1", "1 " }) |raw| try check("TF_GLM_DRAFT_NOISE", raw, false);
+    for ([_][]const u8{ "0", "1", "0.6", "-0.6", "-3", "1e300" }) |raw| try check("TF_GLM_DRAFT_EDGE", raw, true);
+    for ([_][]const u8{ "nan", "inf", "-inf", "1e999", "text" }) |raw| try check("TF_GLM_DRAFT_EDGE", raw, false);
+    for ([_][]const u8{ "2", "0.5", "1e-9", "1e300" }) |raw| try check("TF_GLM_DRAFT_BETA", raw, true);
+    for ([_][]const u8{ "0", "-0", "-1", "nan", "inf", "1e999", "text" }) |raw| try check("TF_GLM_DRAFT_BETA", raw, false);
+    // CUTS: the text's shape at startup (colons, 16 pairs at most, no blank), the pairs when the drafter loads
+    for ([_][]const u8{ "1:0.3", "1:0.3,4:0.5", " 1 : 0.3 , 4 : 0.5 ", "1:0", "2:1", "1:2", "0:0.3", "1:0.3,1:0.4", "a:b" }) |raw| try check("TF_GLM_DRAFT_CUTS", raw, true);
+    for ([_][]const u8{ "", " ", "1", "1:", ":0.3", "1:0.3,", ",1:0.3", "1:0.3:0.4", "1-0.3", "1:0.3\n", "1:0.3,2:0.4,3:0.5,4:0.5,5:0.5,6:0.5,7:0.5,8:0.5,9:0.5,10:0.5,11:0.5,12:0.5,13:0.5,14:0.5,15:0.5,16:0.5,17:0.5" }) |raw| try check("TF_GLM_DRAFT_CUTS", raw, false);
+    // the reader: unset or blank keeps main's defaults; the loader refuses a pair the shape check let through
+    const unset = try dd.Knobs.parse(null, null, null, null);
+    try t.expectEqual(@as(f64, 0), unset.noise);
+    try t.expectEqual(@as(f64, 1), unset.edge);
+    try t.expectEqual(@as(?f64, null), unset.beta);
+    try t.expectEqual(@as(usize, 0), unset.n_cuts);
+    const blank = try dd.Knobs.parse(" ", " ", " ", null);
+    try t.expectEqual(@as(f64, 0), blank.noise);
+    try t.expectEqual(@as(?f64, null), blank.beta);
+    for ([_][]const u8{ "0:0.3", "1:2", "1:0.3,1:0.4", "a:b", "1:nan" }) |raw| try t.expectError(error.InvalidEnvironment, dd.Knobs.parse(null, null, null, raw));
+    // the process's own text through the open's check, on every rank
+    for (draft_knobs) |name| _ = env.unsetenv(name);
+    defer for (draft_knobs) |name| {
+        _ = env.unsetenv(name);
+    };
+    try @import("cuda_env.zig").startup();
+    _ = env.setenv("TF_GLM_DRAFT_CUTS", "1:0.3", 1);
+    try @import("cuda_env.zig").startup();
+    _ = env.setenv("TF_GLM_DRAFT_CUTS", "1", 1);
+    try t.expectError(error.InvalidEnvironment, @import("cuda_env.zig").startup());
+    _ = env.setenv("TF_GLM_DRAFT_CUTS", " ", 1); // blank, not empty: Windows removes a variable set to ""
+    try t.expectError(error.InvalidEnvironment, @import("cuda_env.zig").startup());
+    _ = env.unsetenv("TF_GLM_DRAFT_CUTS");
+    _ = env.setenv("TF_GLM_DRAFT_BETA", "0", 1);
+    try t.expectError(error.InvalidEnvironment, @import("cuda_env.zig").startup());
+}
+
 test "GLM strict env: the context ceiling is a whole token count from 1 to 2147483616; unset or blank keeps config.json's" {
     for (windows) |name| {
         _ = try row(name);
@@ -212,4 +272,32 @@ test "TF_GLM_CONTEXT_CEILING's largest window is the last whose slots, verify ro
     const most = e.rule(@import("cuda_env.zig").ceiling_switch).max;
     try t.expect(capacity(@intCast(most)) <= @as(usize, std.math.maxInt(i32)) + 1);
     try t.expect(capacity(@intCast(most + 1)) > @as(usize, std.math.maxInt(i32)) + 1);
+}
+test "GLM strict env: TF_GLM_KV_SPLIT takes 0, off, 1 or on at GLM's open, and refuses the rest by name" {
+    for (splits) |name| {
+        for ([_][]const u8{ "0", "off", "1", "on" }) |raw| try check(name, raw, true);
+        for ([_][]const u8{ "ON", "true", "yes", "2", " 1", "on " }) |raw| try check(name, raw, false);
+    }
+}
+
+test "GLM strict env: TF_GLM_COPY_SHARE=1 widens TF_GLM_COPIES=1's copies and is refused without them" {
+    const cp = @import("cuda_copy_policy.zig");
+    for ([_]bool{ false, true }) |drafts| {
+        for ([_]?[]const u8{ null, "", " ", "0" }) |raw| for ([_]bool{ false, true }) |asked| {
+            try t.expectEqual(cp.Policy{ .copies = asked and drafts }, try cp.policy(drafts, asked, raw));
+        };
+        try t.expectEqual(cp.Policy{ .copies = drafts, .share = drafts }, try cp.policy(drafts, true, "1"));
+        try t.expectError(error.GlmCopyShareWithoutCopies, cp.policy(drafts, false, "1"));
+        for ([_][]const u8{ "2", "yes", " 1" }) |raw| try t.expectError(error.InvalidEnvironment, cp.policy(drafts, true, raw));
+    }
+    _ = env.unsetenv("TF_GLM_COPIES");
+    _ = env.setenv(cp.share_switch, "1", 1);
+    defer _ = env.unsetenv(cp.share_switch);
+    try t.expectError(error.GlmCopyShareWithoutCopies, cp.read(true));
+    _ = env.setenv("TF_GLM_COPIES", "1", 1);
+    defer _ = env.unsetenv("TF_GLM_COPIES");
+    try t.expectEqual(cp.Policy{ .copies = true, .share = true }, try cp.read(true));
+    try t.expectEqual(cp.Policy{}, try cp.read(false));
+    // the open's refusal reaches the server in GLM's words
+    try t.expect(@import("cuda_native.zig").explain(null, error.GlmCopyShareWithoutCopies) != null);
 }

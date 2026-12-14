@@ -43,7 +43,8 @@ floor) with Zig 0.17.0 from the portable zip, on main at 9d6f1d78c (2026-11-04):
   below). A failed step has an `error:` line and the build exits non-zero; neither happened in that run.
 - The run named 118 distinct skipped tests behind its 153 skips: 37 behind `os.tag == .windows` in the test's own
   source (the key file's 0600 permission tests, request_log, drama_voice_tool, media_fetch_tls and CUDA tp_watch among
-  them), 9 behind "symlinks need privilege on Windows", 22 macOS-only, 9 Linux-only, and 41 behind a checkpoint,
+  them; `TENSORFOLD_REQUEST_LOG` stays off on Windows because it would inherit the file's access), 9 behind
+  "symlinks need privilege on Windows", 22 macOS-only, 9 Linux-only, and 41 behind a checkpoint,
   fixture, device or another guard. Developer Mode (Settings, For developers) or an elevated prompt runs the nine
   symlink tests, which skip only on `PermissionDenied`; three more symlink tests, in `core/learned_part_test.zig`,
   skip on Windows whatever the privilege (an `os.tag == .windows` guard) and are among the 13 skip events the
@@ -55,6 +56,18 @@ floor) with Zig 0.17.0 from the portable zip, on main at 9d6f1d78c (2026-11-04):
   calls`; see [Structured output and required tool calls](#structured-output-and-required-tool-calls) for where a
   source build gets it.
 - The `python3` the tools' commands name may be the Microsoft Store alias on Windows; a python.org install is `python`.
+
+### Field notes
+
+- `tensorfold benchmark` is not supported on Windows; the command itself answers "not supported on Windows yet:
+  run tensorfold serve and a client against it". Measure with a client against `serve`.
+- Under WDDM the CUDA free-memory query does not count other processes' allocations: `tf-cuda-test info` reported
+  `16375 MiB total, 15111 MiB free` while another process held 6,337 MiB by `nvidia-smi`. When another GPU process
+  is running, size from `nvidia-smi`, not the reported free figure.
+- A clone made before `91e77c106` (`* text=auto eol=lf`, 2026-10-21) keeps CRLF in files unchanged since, because git
+  does not renormalise them. The build then panics at configure time with `... boundaries changed` (the panic text
+  now names line endings). `git add --renormalize .` alone updates only the index; the working tree needs
+  `git rm -r --cached . && git reset --hard` (which discards local edits) or a fresh clone.
 
 ### HIP
 

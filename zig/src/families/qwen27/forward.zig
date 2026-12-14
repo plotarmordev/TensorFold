@@ -8,6 +8,7 @@ const Config = @import("config.zig").Config;
 pub const Ref = @import("projection.zig").Ref;
 const Frame = @import("gpu_frame.zig").Frame;
 const ane_mlp = @import("ane_mlp.zig");
+const norm_steer = @import("norm_steer_gpu.zig");
 
 pub const Mixer = struct {
     ptr: *anyopaque,
@@ -19,6 +20,26 @@ pub const Mixer = struct {
 };
 /// Staged references (tf-qwen27-run only): the stream after each stage, the final norm and the head's rows.
 const stage_planes = @import("stage_planes.zig");
+
+/// A pipeline stage's part of the model (RFC #2005): layers [first, end); `heads` runs the final norm and head too.
+pub const StageSpan = struct {
+    first: usize,
+    end: usize,
+    heads: bool,
+    /// The boundary rows: h (the stream) and r (the pending block output), bf16 rows of `hidden`, out then in.
+    hop: ?Hop = null,
+};
+/// Whether a pass over `span` runs layer `index` (null: the whole model runs every layer).
+pub fn holds(span: ?StageSpan, index: usize) bool {
+    const sp = span orelse return true;
+    return index >= sp.first and index < sp.end;
+}
+/// Host hands for the boundary's two planes, h then r, `rows` rows each; the ring's give and take.
+pub const Hop = struct {
+    ptr: *anyopaque,
+    give: *const fn (*anyopaque, h: []const u8, r: []const u8, rows: u32) anyerror!void,
+    take: *const fn (*anyopaque, h: []u8, r: []u8, rows: u32) anyerror!void,
+};
 
 /// One exchange: `x` its index, `ref` this rank's `width` columns of the seam in the window's slot for x.
 pub const Seam = struct { x: u32, ref: Ref };
@@ -86,17 +107,47 @@ pub const Stages = struct {
     norm: ?wts.Tensor = null,
     /// Where the head writes its logits: the frame's, or the MTP head's own (the target's last row stays readable).
     logits: ?Ref = null,
+    /// Whether the target's control-vector plan applies at the block norms; the MTP head's own block sets this false.
+    steer: bool = true,
+    /// A stage's layers and boundary; null runs the whole model.
+    span: ?StageSpan = null,
     /// The rows layer `index`'s post and the final norm run: the tail's on the last layer, else every row.
     fn rowsAt(s: *const Stages, index: usize) Span {
         const f = &s.model.frame;
         if (s.tail_from) |t0| if (index + 1 == s.model.config.layers) return .{ .t0 = t0, .n = s.rows - t0, .dims = f.get(.tail_dims) };
         return .{ .t0 = 0, .n = s.rows, .dims = f.get(.dims) };
     }
+    /// The boundary rows as host bytes of the shared frame (h, then r): the GPU is idle when the hop reads or writes.
+    fn boundaryRows(s: *const Stages, h: Ref, r: Ref) [2][]u8 {
+        const n = @as(usize, s.rows) * s.model.config.hidden * 2;
+        return .{ h.buffer.contents()[h.offset..][0..n], r.buffer.contents()[r.offset..][0..n] };
+    }
+    /// Ends and waits for the lane's command buffer (its boundary rows written), then opens the next behind the fence.
+    fn drain(s: *Stages, lane: *@import("core").segments.Lane) !void {
+        lane.fence.update(lane.enc);
+        lane.enc.end();
+        lane.cb.commit();
+        lane.cb.wait();
+        if (lane.cb.failure()) |msg| {
+            std.log.err("command buffer failed: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        lane.cb = s.model.queue.commandBuffer();
+        lane.enc = lane.cb.compute(.concurrent);
+        lane.fence.wait(lane.enc);
+    }
     pub fn begin(s: *Stages, lane: *@import("core").segments.Lane) !void {
         const m = s.model;
         if (s.rows == 0 or s.rows > m.frame.capacity or lane.k != 0) return error.BadFrameRows;
         s.hidden = m.frame.get(.hidden);
         s.residual = m.frame.get(.residual);
+        if (s.span) |sp| if (sp.first > 0) { // a later stage: the rows come from the one before, h and r
+            const hop = sp.hop orelse return error.StageHopMissing;
+            s.pending = m.frame.get(.output);
+            const p = s.boundaryRows(s.hidden, s.pending.?);
+            try hop.take(hop.ptr, p[0], p[1], s.rows);
+            return;
+        };
         if (m.weights.embed_bf16) |t| {
             try m.glue.embeddingBf16(lane.enc, m.config.hidden, m.config.vocab, wts.ref(t), m.frame.get(.ids), s.hidden, s.rows);
         } else {
@@ -114,6 +165,7 @@ pub const Stages = struct {
     }
     pub fn handoff(_: *Stages, _: *@import("core").segments.Lane, _: usize) !void {}
     pub fn pre(s: *Stages, lane: *@import("core").segments.Lane, index: usize) !void {
+        if (!holds(s.span, index)) return;
         const m = s.model;
         const f = &m.frame;
         const e = lane.enc;
@@ -124,10 +176,17 @@ pub const Stages = struct {
             try @import("loop.zig").preMhc(&m.mhc.?, &m.kernels, m.config, index, layer, m.weights.mhc[m.config.exec_phys[index]], &s.hidden, &s.residual, &s.pending, f, s.rows, e, tap);
             return;
         }
-        try m.kernels.normShift(e, s.hidden, s.pending, wts.ref(layer.norm), f.get(.eps), f.get(.dims), s.residual, f.get(.input), f.get(.sums), h, s.rows, m.config.shift_norms);
+        // The direction for the block before this one rides along with the norm that adds that block's output.
+        const dir = if (s.pending != null) s.direction(index - 1) else null;
+        if (dir) |d| {
+            try norm_steer.encode(&m.kernels, d.plan, e, s.hidden, s.pending.?, wts.ref(layer.norm), f.get(.eps), f.get(.dims), s.residual, f.get(.input), f.get(.sums), d.buffer, h, s.rows);
+        } else {
+            try m.kernels.normShift(e, s.hidden, s.pending, wts.ref(layer.norm), f.get(.eps), f.get(.dims), s.residual, f.get(.input), f.get(.sums), h, s.rows, m.config.shift_norms);
+        }
         e.barrier();
         if (s.pending != null) {
             std.mem.swap(Ref, &s.hidden, &s.residual);
+            // The residual now holds the output of the block before this one, which is layer `index - 1`.
             if (s.hooks.tap) |tap| try tap(s.hooks.ptr, e, index - 1, s.hidden, s.rows);
             if (stage_planes.on) try stage_planes.record(s.model.glue, e, .{ .block = index - 1 }, s.hidden, s.rows);
         }
@@ -137,6 +196,7 @@ pub const Stages = struct {
         return s.hooks.keys != null and s.head == .none and index + 1 == s.model.config.layers;
     }
     pub fn mixer(s: *Stages, lane: *@import("core").segments.Lane, index: usize) !void {
+        if (!holds(s.span, index)) return;
         const m = s.model;
         if (s.keysOnly(index)) {
             try s.hooks.keys.?(s.hooks.ptr, lane.enc, index, layerAt(m, index).mixer.attention, &m.frame, s.rows);
@@ -150,6 +210,7 @@ pub const Stages = struct {
         lane.enc.barrier();
     }
     pub fn post(s: *Stages, lane: *@import("core").segments.Lane, index: usize) !void {
+        if (!holds(s.span, index)) return;
         if (s.keysOnly(index)) return;
         const m = s.model;
         const f = &m.frame;
@@ -174,8 +235,9 @@ pub const Stages = struct {
             e.barrier();
             out_in = f.get(.mixed);
         }
+        const out_sums = if (outSums(m, s.reduce)) sums(f, .sums, s.rows) else null;
         const product = if (split_attention) s.reduce.?.next() else null;
-        if (product) |sm| try m.kernels.quant(lane.enc, out, out_in, null, f.get(.dims), sm.ref, s.rows) else try m.kernels.quant(lane.enc, out, out_in, null, t.dims, t.at(f.get(.output), h), t.n);
+        if (product) |sm| try m.kernels.quant(lane.enc, out, out_in, out_sums, f.get(.dims), sm.ref, s.rows) else try m.kernels.quant(lane.enc, out, out_in, out_sums, t.dims, t.at(f.get(.output), h), t.n);
         lane.enc.barrier();
         if (product) |sm| {
             s.reduce.?.rowsOut(&e, sm, f.get(.output), s.rows, out.n, h);
@@ -279,15 +341,34 @@ pub const Stages = struct {
     pub fn finish(s: *Stages, lane: *@import("core").segments.Lane) !void {
         const m = s.model;
         const f = &m.frame;
+        if (s.span) |sp| if (sp.hop) |hop| { // this stage's rows on to the next; rank 0 takes the last stage's back
+            try s.drain(lane);
+            const out = s.boundaryRows(s.hidden, s.pending orelse return error.StageNoRows);
+            try hop.give(hop.ptr, out[0], out[1], s.rows);
+            if (!sp.heads) return;
+            s.hidden = f.get(.hidden);
+            s.residual = f.get(.residual);
+            s.pending = f.get(.output);
+            const in = s.boundaryRows(s.hidden, s.pending.?);
+            try hop.take(hop.ptr, in[0], in[1], s.rows);
+        };
+        if (s.span) |sp| if (!sp.heads) return;
         // The head seam reopens the encoder, so it goes back in the lane; rank 0's half-vocab argmax is not a token.
         var e = lane.enc;
         if (s.keysOnly(m.config.layers - 1)) return if (s.tail) |tail| tail.encode(tail.ptr, e);
         const h: u32 = @intCast(m.config.hidden);
         const t = s.rowsAt(m.config.layers - 1);
         const pending: ?Ref = if (s.pending) |p| t.at(p, h) else null;
-        try m.kernels.normShift(e, t.at(s.hidden, h), pending, wts.ref(s.norm orelse m.weights.norm), f.get(.eps), t.dims, t.at(s.residual, h), t.at(f.get(.input), h), t.sums(f.get(.sums)), h, t.n, m.config.shift_norms);
+        // The last block's output is layer `layers - 1`, and the direction for it rides along with the norm.
+        const dir = if (pending != null) s.direction(m.config.layers - 1) else null;
+        if (dir) |d| {
+            try norm_steer.encode(&m.kernels, d.plan, e, t.at(s.hidden, h), pending.?, wts.ref(s.norm orelse m.weights.norm), f.get(.eps), t.dims, t.at(s.residual, h), t.at(f.get(.input), h), t.sums(f.get(.sums)), d.buffer, h, t.n);
+        } else {
+            try m.kernels.normShift(e, t.at(s.hidden, h), pending, wts.ref(s.norm orelse m.weights.norm), f.get(.eps), t.dims, t.at(s.residual, h), t.at(f.get(.input), h), t.sums(f.get(.sums)), h, t.n, m.config.shift_norms);
+        }
         e.barrier();
         std.mem.swap(Ref, &s.hidden, &s.residual);
+        // The residual now holds the output of the last block, which is layer `layers - 1`.
         if (s.hooks.tap) |tap| try tap(s.hooks.ptr, e, m.config.layers - 1, s.hidden, s.rows);
         if (stage_planes.on) {
             // the last block is the residual stream; final is the normed rows the head reads (f.input)
@@ -322,6 +403,20 @@ pub const Stages = struct {
         }
         if (s.tail) |tail| try tail.encode(tail.ptr, e);
     }
+
+    /// The direction that steers the layer whose residual just landed; none in force (or off) means nothing done.
+    pub fn direction(s: *const Stages, layer: usize) ?Direction {
+        if (!s.steer) return null;
+        const plan = s.model.steer orelse return null;
+        const buffer = plan.dir(@intCast(layer)) orelse return null;
+        return .{ .plan = plan, .buffer = buffer };
+    }
+
+    /// A direction on the device and the plan it belongs to, whose alpha it is added at.
+    pub const Direction = struct {
+        plan: *@import("steer.zig").Plan,
+        buffer: mtl.Buffer,
+    };
 };
 
 /// `e` is the caller's encoder, but seams reopen it: the final one is written back through the pointer, so commit it.
@@ -370,4 +465,11 @@ pub fn layerAt(m: *const Model, index: usize) wts.Layer {
 /// A norm's or the MLP gate's group sums for the frame's padded rows.
 pub fn sums(f: *Frame, field: @import("gpu_frame.zig").Field, rows: u32) @import("quant_gpu.zig").Sums {
     return .{ .ref = f.get(field), .stride = @import("quant_gpu.zig").padded(rows) };
+}
+
+/// Producer sums stay off after the repeated four-stream M5 regression; standalone sums keep the consumer ordering.
+pub fn outSums(m: anytype, reduce: anytype) bool {
+    _ = m;
+    _ = reduce;
+    return false;
 }

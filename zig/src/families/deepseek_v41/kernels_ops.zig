@@ -23,6 +23,8 @@ pub const pfd = shapes.pfd;
 pub const Functions = struct {
     attn: [8]cuda.Function,
     attn_split: [2][8]cuda.Function, // [P 1, P 4][instance]
+    /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+    attn_part: ?@import("kernels_attn_part.zig").Set = null,
     topk: cuda.Function,
     /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk)
     topk_b: cuda.Function,
@@ -37,6 +39,8 @@ pub const Functions = struct {
     paced: cuda.Function,
     segments: [2]cuda.Function, // bulk false / true
     topk_keys: cuda.Function,
+    /// the release's fp32 logits: 48-bit keys (topk_keys.cu's topk_kernel_wide)
+    topk_keys_wide: cuda.Function,
     swiglu: cuda.Function,
     add: cuda.Function,
     add_bf16: cuda.Function,
@@ -74,6 +78,7 @@ pub const Functions = struct {
             f.attn_split[pi][i] = try m_attn.function(name);
             if (!try fitShared(f.attn_split[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
         };
+        f.attn_part = try @import("kernels_attn_part.zig").load(m_attn, optin);
         f.topk = try m_topk.function(topk.symbol);
         if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
         f.topk_b = try m_topk_b.function(topk.symbol_b);
@@ -105,6 +110,7 @@ pub const Functions = struct {
         f.paced = try m_pace.function("_ZN12dsv41_l2pace12paced_kernelEPKlijmm");
         f.segments = .{ try m_l2pf.function("_ZN6tfl2pf15segments_kernelILb0EEEvPKlij"), try m_l2pf.function("_ZN6tfl2pf15segments_kernelILb1EEEvPKlij") };
         f.topk_keys = try m_keys.function("_ZN15dsv41_topk_keys11topk_kernelEPKfxiiPfPx");
+        f.topk_keys_wide = try m_keys.function("_ZN15dsv41_topk_keys16topk_kernel_wideEPKfxiiPfPx");
         f.swiglu = try m_pw.function("_ZN15dsv41_pointwise13swiglu_kernelEPKfxS1_xPfxif");
         f.add = try m_pw.function("_ZN15dsv41_pointwise10add_kernelEPfPKfx");
         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
@@ -292,12 +298,13 @@ pub const Ops = struct {
         if (a.qrope != 0 and split == 0) return error.Unsupported; // "q's RoPE folds into the split kernel only"
         var args: cuda.Args = .{};
         args.add(a);
-        const hb: usize = @intCast(@divTrunc(a.H, attn.BMQ));
+        const hb: usize = @intCast(attn.tiles(a.H)); // a 24-head share: a partial last tile, scratch over scratchHeads(H)
         const R: usize = @intCast(a.R);
+        const set: @import("kernels_attn_part.zig").Set = if (@rem(a.H, attn.BMQ) == 0) .{ .one = o.f.attn, .split = o.f.attn_split } else o.f.attn_part orelse return error.Unsupported;
         switch (split) {
-            0 => try o.go(o.f.attn[i], .{ attn.NCH, hb, R }, attn.NT, attn.SMEM, null, &args),
-            1 => try o.go(o.f.attn_split[0][i], .{ attn.NCH, hb, R }, attn.NT, attn.splitSmem(1), null, &args),
-            4 => try o.go(o.f.attn_split[1][i], .{ attn.NCH * 4, hb, R }, attn.NT, attn.splitSmem(4), .{ .x = 4 }, &args),
+            0 => try o.go(set.one[i], .{ attn.NCH, hb, R }, attn.NT, attn.SMEM, null, &args),
+            1 => try o.go(set.split[0][i], .{ attn.NCH, hb, R }, attn.NT, attn.splitSmem(1), null, &args),
+            4 => try o.go(set.split[1][i], .{ attn.NCH * 4, hb, R }, attn.NT, attn.splitSmem(4), .{ .x = 4 }, &args),
             else => return error.Unsupported,
         }
     }
@@ -420,8 +427,8 @@ pub const Ops = struct {
         try o.go(o.f.paced, .{ ctas, 1, 1 }, 32, 0, null, &args);
     }
 
-    /// pick.top (topk_keys.cu): each row's best k of bf16-valued fp32 logits, value desc then column asc.
-    pub fn topKeys(o: Ops, lg: u64, ld: usize, rows: usize, C: usize, k: usize, vals: u64, cols: u64) !void {
+    /// pick.top (topk_keys.cu): each row's best k, value desc then column asc; `wide`: fp32 bits, else bf16-valued.
+    pub fn topKeys(o: Ops, lg: u64, ld: usize, rows: usize, C: usize, k: usize, vals: u64, cols: u64, wide: bool) !void {
         if (rows < 1 or C < 1 or C > topk_keys.max_cols or k < 1 or k > @min(C, topk_keys.max_k)) return error.Shape;
         var args: cuda.Args = .{};
         args.add(lg);
@@ -430,7 +437,7 @@ pub const Ops = struct {
         args.add(@as(c_int, @intCast(k)));
         args.add(vals);
         args.add(cols);
-        try o.go(o.f.topk_keys, .{ rows, 1, 1 }, 1024, 0, null, &args);
+        try o.go(if (wide) o.f.topk_keys_wide else o.f.topk_keys, .{ rows, 1, 1 }, 1024, 0, null, &args);
     }
 
     /// The shared expert's pointwise part: act = silu(min(g, limit)) * clamp(u, +-limit) (fp32, strides in elements).

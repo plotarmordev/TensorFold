@@ -9,57 +9,76 @@
 
 # TensorFold
 
-TensorFold serves language models from a Zig binary on Apple Silicon and NVIDIA GPUs.
-The engine reads checkpoints, tokenizes requests and runs Metal or CUDA kernels directly.
+TensorFold serves language models from a Zig binary on Apple Silicon, NVIDIA and AMD GPUs.
+The engine reads checkpoints, tokenizes requests and runs Metal, CUDA or HIP kernels directly.
 Serving needs no Python or MLX installation.
 
 Building with a coding agent? Have it load the [contributor skill](docs/recipes/SKILL.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md#contributing-with-agents).
 
 ## Quick start
 
-Start with Qwen3.5-2B, a small 4-bit checkpoint. The commands below download its pinned revision, then serve it as
-`local-model`. Model weights have their own licenses.
+Each platform block is one invocation. It installs TensorFold, chooses a catalog model that fits the machine, downloads its
+pinned checkpoint after confirmation, serves it and sends one test prompt. Model weights have their own licenses.
+`--check` prints one reply and stops the server. To serve until Ctrl-C instead, use the same block without `--check` and set a
+nonempty `TENSORFOLD_API_KEY`; send that value as the bearer credential.
 
 ### Mac with Apple Silicon
 
-Install with Homebrew, then start the server:
-
 ```sh
-brew install ashhart/tensorfold/tensorfold
-tensorfold pull mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3
-tensorfold serve mlx-community/Qwen3.5-2B-MLX-4bit --name local-model --context 8192 --no-thinking
+brew install ashhart/tensorfold/tensorfold && tensorfold start --check
 ```
 
 ### Linux with an NVIDIA GPU
 
 Needs glibc 2.28 or newer and NVIDIA driver R580 or newer (CUDA 13.0). The [run guide](docs/run-guide.md#platform-setup)
-lists the archive's requirements; Windows has [its own guide](docs/WINDOWS.md).
+lists the archive's requirements.
 
 ```sh
-V=1.3.5
+sh -c 'set -e
+V=1.4.2
 case "$(uname -m)" in
   aarch64|arm64) PLATFORM=linux-aarch64 ;;
   x86_64) PLATFORM=linux-x86_64 ;;
-  *) echo 'No release archive for this CPU' >&2; exit 1 ;;
+  *) echo "No release archive for this CPU" >&2; exit 1 ;;
 esac
 curl -fLO "https://github.com/ashhart/TensorFold/releases/download/v$V/tensorfold-$V-$PLATFORM.tar.gz"
 curl -fLO "https://github.com/ashhart/TensorFold/releases/download/v$V/tensorfold-$V-$PLATFORM.tar.gz.sha256"
 sha256sum -c "tensorfold-$V-$PLATFORM.tar.gz.sha256"
 tar -xzf "tensorfold-$V-$PLATFORM.tar.gz"
-export PATH="$PWD/tensorfold-$V-$PLATFORM/bin:$PATH"
-tensorfold() { command tensorfold-native "$@"; }
-tensorfold pull mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3
-tensorfold serve mlx-community/Qwen3.5-2B-MLX-4bit --name local-model --context 8192 --no-thinking
+"$PWD/tensorfold-$V-$PLATFORM/bin/tensorfold-native" start --check'
+```
+
+### Linux with an AMD GPU (ROCm / HIP)
+
+Build from source on Linux x86_64 with ROCm/HIP installed (`hipcc`, `libamdhip64.so`, user in `render` and `video`
+groups) and Zig 0.17.0. Pick the exact `-Dgpu` target reported by `rocminfo` (for example `gfx1201` for Radeon AI PRO
+R9700, `gfx1151` for Strix Halo, `gfx1100` for RX 7900). See [Linux and AMD (ROCm / HIP)](RUNBOOK.md#linux-and-amd-rocm--hip)
+for Ubuntu 24.04/26.04 prerequisites, `ldconfig`/`TENSORFOLD_HIP`, and multi-GPU selection (`HIP_VISIBLE_DEVICES`):
+
+```sh
+zig build -Dgpu=gfx1201 -Dhipcc=/opt/rocm/bin/hipcc
+./zig-out/native-hip/bin/tensorfold-native serve /path/to/model --name local-model --host 127.0.0.1 --port 8080
+```
+
+### Windows with an NVIDIA GPU
+
+From the x64 Native Tools Command Prompt with Zig 0.17.0 and CUDA 13.0 installed, pick `-Dsm` for the GPU as the
+[Windows guide](docs/WINDOWS.md) explains, then run this one `cmd.exe` invocation:
+
+```bat
+zig build native install -Dsm=89 -Dstrip=true ^
+  -Dnvcc="%CUDA_PATH%\bin\nvcc.exe" && zig-out\native\bin\tensorfold-native.exe start --check
 ```
 
 ### Send a request
 
-Leave the server running. In another terminal, on either platform:
+With the persistent server running, replace `<served-name>` with its name from `/v1/models` and run this from a POSIX shell:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"local-model","messages":[{"role":"user","content":"Say hello in one sentence."}],"max_tokens":128,"temperature":0}'
+  -H "Authorization: Bearer $TENSORFOLD_API_KEY" \
+  -d '{"model":"<served-name>","messages":[{"role":"user","content":"Say hello in one sentence."}],"max_tokens":128,"temperature":0}'
 ```
 
 The API also serves completions, Responses and Anthropic Messages. `/v1/models` lists the served name.
@@ -75,15 +94,21 @@ With the server above still running, `tensorfold chat --url http://127.0.0.1:808
 `echo "Say hello." | tensorfold chat --url http://127.0.0.1:8080` prints one reply for a script.
 See [the chat command](docs/chat.md) for its flags and the serve flags it passes on.
 
+`tensorfold mcp` lets an AI coding assistant such as Claude Code, Codex or Cursor describe this machine, list and
+download models, and start and stop local servers through Model Context Protocol tools. Add it to Claude Code with
+`claude mcp add tensorfold -- tensorfold mcp`. [The MCP guide](docs/mcp.md) covers the tools and other clients.
+
 ## Docs
 
 - [Run guide](docs/run-guide.md): platform setup, requests, parallel requests, exact decoding, context compaction,
   Cortheon mode, every serve flag, the Mac app and TensorFold Starlight.
 - [Supported models](docs/supported-models.md): which checkpoints run on which machines, models on disk and model discovery.
 - [Living Weights (experimental)](docs/living-weights.md): teach a running model new facts in its own weights.
-- [Installation runbook](RUNBOOK.md): macOS and CUDA installation, paired Metal serving and troubleshooting.
+- [Control vectors](docs/control-vectors.md): steer Qwen3.8-27B on Metal with `--glp FILE` and `--glp-alpha ALPHA`, the vector file's format and how one is brought.
+- [Installation runbook](RUNBOOK.md): macOS, CUDA and AMD ROCm/HIP installation, paired Metal serving and troubleshooting.
 - [Windows](docs/WINDOWS.md), [TensorFold Web](docs/web.md) and [the Mac app](app/README.md).
 - [API](docs/api.md), [Cortheon mode](docs/cortheon.md) and [known issues](docs/known-issues.md).
+- [Claude Code](docs/claude-code.md): point it at a local server, name its model, and keep its prompt prefix cacheable.
 - [Evaluating TensorFold](docs/evaluating.md) and [community benchmarks](docs/community-benchmarks.md).
 - [Usable memory profiles](docs/memory-profiling.md): how to record applied budgets, context, cache state and process peaks.
 - [Contributing](CONTRIBUTING.md): ATC and agents, builds, tests and the exactness and performance gates.

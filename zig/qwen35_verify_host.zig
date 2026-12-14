@@ -97,6 +97,7 @@ fn device(d: *cuda.Driver, gb10: bool, wide: bool) q.engine.Engine {
     e.affine.gemv_fn = function(d, 2);
     e.affine.group_fn = function(d, 3);
     e.affine.prefill_fn = function(d, 4);
+    e.affine.prefill2_fn = null;
     e.affine.prefill22_fn = function(d, 4);
     e.affine.half_prompt = false;
     if (@hasField(cuda.qlinear.Affine4Kernels, "verify_fn")) e.affine.verify_fn = function(d, 5);
@@ -104,11 +105,12 @@ fn device(d: *cuda.Driver, gb10: bool, wide: bool) q.engine.Engine {
     if (@hasField(cuda.qlinear.Affine4Kernels, "verify128_fn")) e.affine.verify128_fn = function(d, 7);
     e.affine.gemv_blocks = 1;
     e.affine.split = null;
+    e.affine.volta = null;
     e.affine.pdl = gb10;
     e.affine.wide_verify = wide;
     return e;
 }
-fn project(e: *q.engine.Engine, rows: usize, n: usize) !void {
+pub fn project(e: *q.engine.Engine, rows: usize, n: usize) !void {
     Trace.count = 0;
     const p: q.engine.Proj = .{ .a4 = .{ .w = 10, .s = 20, .b = 30, .n = n, .k = 8192, .npad = n } };
     try e.projSums(p, 0x10000, 0x20000, 0x30000, rows, false, 0);
@@ -246,6 +248,7 @@ test "MLP128 leaves the lane GEMV column coverage unchanged" {
     var d: cuda.Driver = undefined;
     d.api.cuLaunchKernel = Probe.launch;
     var a: cuda.qlinear.Affine4Kernels = undefined;
+    a.volta = null;
     a.mlp128 = true;
     a.gemv_fn = function(&d, 2);
     a.gemv_blocks = 1000;

@@ -55,26 +55,42 @@ pub fn idleWork(h: anytype) bool {
 
 /// The store's view of a kept state: the n-gram history at it (16 bytes), then its buffer as snapshot.zig lays it out.
 pub fn image(comptime H: type) rows.Image {
-    return .{ .parts = parts, .gather = gather, .blank = Blank(H).blank, .scatter = scatter };
+    return .{ .parts = Parts(H).parts, .gather = gather, .blank = Blank(H).blank, .scatter = scatter };
 }
 
 /// The same image for a shared session's kept state, the bare snapshot (Backend.snapSave); B holds `e` and `gpa`.
 pub fn stateImage(comptime B: type) rows.Image {
-    return .{ .parts = parts, .gather = gatherState, .blank = BlankState(B).blank, .scatter = scatterState };
+    return .{ .parts = PartsState(B).parts, .gather = gatherState, .blank = BlankState(B).blank, .scatter = scatterState };
 }
 
 const hist = 16;
 
-/// The history, the DeltaNet states, each layer's key heads, value heads and indexer keys by row, the tail.
-fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
-    const sh = snap.shape;
+fn appendParts(sh: snap.ShapeLayout, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
     try out.append(a, .{ .bytes = hist });
     try out.append(a, .{ .bytes = sh.deltanet });
     for (0..sh.layers) |_| {
-        for (0..4) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.key_row, .row = sh.key_row });
-        try out.append(a, .{ .bytes = @as(u64, at) * sh.raw_row, .row = sh.raw_row });
+        for (0..4) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.key_row, .row = @intCast(sh.key_row) });
+        try out.append(a, .{ .bytes = @as(u64, at) * sh.raw_row, .row = @intCast(sh.raw_row) });
     }
     try out.append(a, .{ .bytes = sh.tail });
+}
+
+fn Parts(comptime H: type) type {
+    return struct {
+        fn parts(ptr: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+            const h: *H = @ptrCast(@alignCast(ptr));
+            try appendParts(snap.shapeFor(h.eng.r.shape, h.eng.m.has_mtp), at, out, a);
+        }
+    };
+}
+
+fn PartsState(comptime B: type) type {
+    return struct {
+        fn parts(ptr: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+            const b: *B = @ptrCast(@alignCast(ptr));
+            try appendParts(snap.shapeFor(b.e.r.shape, b.e.m.has_mtp), at, out, a);
+        }
+    };
 }
 
 fn gather(_: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
@@ -139,7 +155,7 @@ fn copyIn(st: *snap.State, ranges: []const rows.image.Range, in: []const u8) voi
 }
 
 /// What learned and disk states read under: checkpoint, kernel sources, modes, the probe's bits, the OS build and chip.
-pub fn identity(gpa: Allocator, io: std.Io, dir: []const u8, eng: *fx.Engine) !struct { id: u64, rate: f64 } {
+pub fn identity(gpa: Allocator, io: std.Io, dir: []const u8, eng: *fx.Engine) !?struct { id: u64, rate: f64 } {
     var h = std.hash.Wyhash.init(0x6678);
     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
     const probe = try learned.probe(eng, gpa);
@@ -154,12 +170,22 @@ pub fn identity(gpa: Allocator, io: std.Io, dir: []const u8, eng: *fx.Engine) !s
     h.update(api.prompt_imprint.osBuild(&os));
     h.update(std.mem.span(eng.r.device.name()));
     @import("disk_identity.zig").profile(&h, .{ .family = "qwen4_exp", .backend = "metal" });
-    return .{ .id = try @import("disk_identity.zig").scoped(gpa, io, dir, try withInputs(withPolicy(h.final(), eng.r), gpa, io, eng.r)), .rate = 4143.0 / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+    const id = servingKey(h.final(), gpa, io, dir, eng.r) catch |err| {
+        if (err != error.UnverifiedPersistence) return err;
+        std.log.info("flash next: persisted state stays cold until input content digests are verified", .{});
+        return null;
+    };
+    return .{ .id = id, .rate = 4143.0 / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+}
+
+fn servingKey(legacy: u64, a: Allocator, io: std.Io, dir: []const u8, run: anytype) !u64 {
+    return @import("disk_identity.zig").scopedVerified(a, io, dir, try withInputs(withPolicy(legacy, run), a, io, run));
 }
 
 /// --learn-conversations or --spill-gib: the store under `l.root`, attached to the cache (Imprint's cut files unread).
-pub fn attach(gpa: Allocator, store: *api.prompt_cache.Store, id: anytype, l: anytype) !*rows.Rows {
-    const r = try rows.attach(gpa, store, .{ .root = l.root, .identity = id.id, .cap = l.cap, .floor = l.floor, .daily = l.daily, .lookahead = store.rules.lookahead, .planned = store.rules.planned, .spill = l.spill, .slots = l.slots });
+pub fn attach(gpa: Allocator, store: *api.prompt_cache.Store, optional: anytype, l: anytype, longest: u32) !?*rows.Rows {
+    const id = optional orelse return null;
+    const r = try rows.attach(gpa, store, @import("metal_spill.zig").rowOptions(l, id.id, store.rules, longest));
     r.prefill_rate = id.rate;
     std.log.info("flash next: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, l.cap >> 20 });
     return r;
@@ -188,4 +214,61 @@ pub fn withFiles(legacy: u64, a: Allocator, io: std.Io, files: []const c_int) !u
 /// The loaded weight files and metadata, including a supplied reference outside the checkpoint.
 pub fn withInputs(legacy: u64, a: Allocator, io: std.Io, run: anytype) !u64 {
     return @import("persistence_policy.zig").mapped(try withFiles(legacy, a, io, run.files.items), a, run.maps.items);
+}
+
+const PermitProbe = struct {
+    fn charge(at: u32) u64 {
+        return @as(u64, at) * 8 + 28;
+    }
+    fn bytes(_: *anyopaque, at: u32) u64 {
+        return charge(at);
+    }
+    fn save(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
+        return error.NotAtMark;
+    }
+    fn restore(_: *anyopaque, _: ?*anyopaque, _: api.prompt_cache.Saved) anyerror!void {
+        return error.CopyFailed;
+    }
+    fn drop(_: *anyopaque, _: api.prompt_cache.Saved) void {}
+    fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+        try out.append(a, .{ .bytes = 16 });
+        try out.append(a, .{ .bytes = @as(u64, at) * 8, .row = 8 });
+        try out.append(a, .{ .bytes = 12 });
+    }
+    fn gather(_: *anyopaque, _: api.prompt_cache.Saved, _: []const rows.image.Range, _: []u8) anyerror!void {
+        return error.GatherFailed;
+    }
+    fn blank(_: *anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
+        return error.NoSnapshotSlot;
+    }
+    fn scatter(_: *anyopaque, _: api.prompt_cache.Saved, _: []const rows.image.Range, _: []const u8) anyerror!void {
+        return error.CopyFailed;
+    }
+    fn snapshots(p: *PermitProbe) api.prompt_cache.Snapshots {
+        return .{ .ptr = p, .vtable = &.{ .bytes = PermitProbe.bytes, .save = PermitProbe.save, .restore = PermitProbe.restore, .drop = PermitProbe.drop, .rows = &.{ .parts = PermitProbe.parts, .gather = PermitProbe.gather, .blank = PermitProbe.blank, .scatter = PermitProbe.scatter } } };
+    }
+};
+
+test "Flash Next disk: the served window sizes the eviction allowance past the default permit" {
+    const longest: u32 = 1 << 28; // eight row bytes per token: over 2 GiB
+    var probe: PermitProbe = .{};
+    var store = api.prompt_cache.Store.init(std.testing.allocator, probe.snapshots(), .{}, 8 << 30);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const learn = .{ .root = root, .cap = @as(u64, 1) << 34, .floor = @as(u64, 0), .daily = @as(u64, 1) << 34, .spill = rows.Spill.finish, .slots = @as(u32, 4), .max_age_s = @as(u64, 0), .reclaim_others = false };
+    const open_id: ?struct { id: u64, rate: f64 } = .{ .id = 7, .rate = 1 };
+    const r = (attach(std.testing.allocator, &store, open_id, learn, longest) catch |err| {
+        store.deinit();
+        return err;
+    }).?;
+    defer {
+        store.deinit();
+        r.deinit();
+    }
+    const whole = try rows.write.coldCharge(r, longest);
+    try std.testing.expect(whole > 1 << 30);
+    try std.testing.expectEqual(@as(u64, 1 << 30), r.staging_bytes); // the sliced cap stays bounded
+    try std.testing.expectEqual(@max(1 << 30, @min(whole, store.budget)), rows.write.slice.evictionAllowance(r));
 }

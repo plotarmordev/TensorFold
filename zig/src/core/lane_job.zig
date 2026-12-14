@@ -23,6 +23,7 @@ pub const Job = struct {
     started: bool = false,
     prefill_sent: bool = false, // a lone driver's prefilled event went out
     fill_began: bool = false, // its first prompt chunk ran
+    progress_rows: u32 = 0, // the most prompt rows a progress event has shown (return_progress requests)
     submitted: i96 = 0,
     admitted_ns: ?i96 = null, // first admission only, retained if a background pass later yields
     fill_wait: usize = 0, // chunk choices it has waited since admission or its last chunk
@@ -35,10 +36,14 @@ pub const Job = struct {
     entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
     lent: ?u64 = null, // a filling job's kept state (its serial), given back until its first call borrows it again
     cache_promise: @import("prompt_cache_reserve.zig").Room = .{}, // net room for this pass, until kept or ended
+    scoped: ?*@import("handover_stores.zig").Slot = null, // #2349: its handover scope's store, held while it runs
+    handover_refused: bool = false, // #2349: its handed-over state failed to restore; nothing of a fresh prefill goes out
+    fork_mark: bool = false,
     marks: []const u32 = &.{}, // where the pass keeps states (gpa-owned)
     frame: u32 = 0, // exact family frame, before its compact cache-word hash
     key: []u32 = &.{}, // the request's cache key with its image frame in the first word (gpa-owned); empty: its own
     kept0: u64 = 0, // the store's kept count when the job looked it up
+    request_gen: u64 = 0, // monotonic prompt-cache request generation shared across this job's marks
     seq: u64 = 0, // its admission's number
     waits_since: ?u64 = null, // the admissions count when it first waited at the head for pool room
     reached: u32 = 0, // the furthest mark its prompt pass has stood at, kept or not
@@ -48,6 +53,24 @@ pub const Job = struct {
     wait_reason: @import("wait_reason.zig").Wait = .engine_busy, // while queued: the hold its last admission try met
     fell_back: bool = false, // its saved prefix's restore fallback is counted (once a request)
     backlog: @import("lane_host_backlog.zig").Watch = .{}, // a slow reader's hold on its stream (engine thread only)
+    memory_snap: ?*anyopaque = null, // Folded Memory Weights v3 transient Snap (freed on job finish)
+    memory_prompt: []u32 = &.{}, // [M virtual prefix zeros ++ stripped user prompt] (gpa-owned)
+    memory_refused: bool = false, // its memory prefix could not be restored: it runs its own prompt instead
+    memory_version: ?u64 = null, // the published memory version its routing saw, which its reply reports
+    why: pc.why.Why = .{}, // its lookup's reason; bypass until one runs
+    remote: ?@import("lane_remote.zig").Filled = null, // a prefix another machine filled, until it is restored
+    ticket: ?*@import("lane_remote.zig").Ticket = null, // its fill under way while it is queued
+    remote_looked: bool = false, // queued, it was weighed for a remote fill once
+    exported: bool = false, // a handoff request's state went to the exporter (or its failure did)
+    cut: [1]u32 = .{0}, // a handoff request's one chunk start: its prompt's last token
+
+    pub fn adaptiveStats(job: *const Job) ?api.Stats.Adaptive {
+        const cfg = job.host.core.cfg;
+        const edit_cache = if (job.promptStore()) |cache| cache.rules.edit_cache orelse cfg.edit_cache else false;
+        if (!cfg.edit_cache and !cfg.suffix_vote and !edit_cache) return null;
+        const votes = cfg.suffix_vote and job.started and job.custom == null;
+        return .{ .edit_cache = edit_cache, .suffix_vote = cfg.suffix_vote, .voted_tokens = if (votes) job.proposer.voted_tokens else 0, .voted_accepted = if (votes) job.proposer.voted_accepted else 0 };
+    }
 
     /// Record first admission once (a family planner's too, a yielding background pass's kept) and clear its wait.
     pub fn noteAdmission(job: *Job) void {
@@ -59,6 +82,22 @@ pub const Job = struct {
     pub fn cacheKey(job: *const Job) []const u32 {
         return if (job.key.len > 0) job.key else job.request.cacheKey();
     }
+
+    /// The store this job looks up and keeps in: its handover scope's own, or the shared cache (#2349).
+    pub fn promptStore(job: *const Job) ?*pc.Store {
+        if (job.request.scope == 0) return job.host.cache;
+        return if (job.scoped) |x| x.store else null;
+    }
+
+    /// #2349: a scoped job whose handed-over state failed to restore. It fails; a fresh prefill never stands in.
+    pub fn refusesHandover(job: *Job) bool {
+        if (job.request.scope == 0 or !job.stream.reuse_failed) return false;
+        job.handover_refused = true;
+        if (job.scoped) |x| x.lost = true; // later requests in this scope fail too, none prefills in its place
+        return true;
+    }
+
+    pub const refused_reason = "handover_not_loaded: the handed-over state failed to restore, so no fresh prefill stands in for it";
 
     /// The backend's prompt pass stands at a mark: the cache keeps the stream's state there.
     pub fn kept(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
@@ -74,15 +113,45 @@ pub const Job = struct {
         const job: *Job = @ptrCast(@alignCast(ptr));
         job.reached = @max(job.reached, at); // a request waiting for this cut goes on, whether the store keeps it or not
         job.reported(); // before a keep can evict the entry the pass restored
+        if (job.request.scope != 0 and s.reuse_failed) { // #2349: a refused handover's fallback prefill keeps nothing
+            if (job.scoped) |x| x.lost = true;
+            return;
+        }
+        if (job.request.scope != 0) { // #2349: its scope's own store, never the shared queue's
+            if (job.promptStore()) |store| _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, s, job.request.chunks, job.host.spans(job.request), job.request.images, job.frame);
+            return;
+        }
+        const store = job.host.cache orelse return;
+        if (s.reuse.remote and !s.reuse_failed and !job.host.handoff.keep_remote) return; // TF_PREFILL_KEEP=0: nothing on a pulled prefix
+        const previous_remote = store.keep_remote;
+        store.keep_remote = s.reuse.remote and !s.reuse_failed;
+        defer store.keep_remote = previous_remote;
+        const previous_spliced = store.keep_spliced;
+        store.keep_spliced = s.reuse.spliced and !s.reuse_failed;
+        defer store.keep_spliced = previous_spliced;
         const cache = @import("lane_cache_queue.zig");
         if (cancelled) cache.interrupted(job.host, job, s, at) else cache.keep(job.host, job, s, at);
     }
 
+    /// The warm pass's keep of `s`'s state at `at`, kept as remote when it stands on a remote prefix.
+    pub fn keep(job: *Job, s: *lanes.Stream, at: u32) void {
+        const store = job.host.cache orelse return;
+        if (s.reuse.remote and !s.reuse_failed and !job.host.handoff.keep_remote) return; // TF_PREFILL_KEEP=0
+        store.keep_remote = s.reuse.remote and !s.reuse_failed; // on another machine's prefix (a refused copy prefilled here)
+        defer store.keep_remote = false;
+        const previous_spliced = store.keep_spliced;
+        store.keep_spliced = s.reuse.spliced and !s.reuse_failed;
+        defer store.keep_spliced = previous_spliced;
+        _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, s, job.request.chunks, job.host.spans(job.request), job.request.images, job.frame);
+    }
+
     /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
     pub fn reported(job: *Job) void {
+        @import("lane_remote.zig").drop(job);
+        @import("lane_export.zig").unexported(job);
         const e = job.entry orelse return;
         job.entry = null;
-        const store = job.host.cache orelse return;
+        const store = job.promptStore() orelse return;
         if (!job.started) return store.release(e);
         job.stream.reuse.saved = null; // the backend restores before its first chunk; a later keep may free it
         const ok = !job.stream.reuse_failed and job.stream.cached == e.at;
@@ -91,6 +160,7 @@ pub const Job = struct {
 
     /// Into the fill queue: its kept state goes back to the store until its first call, so none is pinned meanwhile.
     pub fn lending(job: *Job) *Job {
+        if (job.request.scope != 0) return job; // #2349: a scoped job keeps its borrow, so no lookup again finds a shorter state
         const e = job.entry orelse return job;
         const store = job.host.cache orelse return job;
         if (e.serial == 0) return job; // not the index's (it numbers every entry it adds): the borrow stays

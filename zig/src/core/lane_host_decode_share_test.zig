@@ -294,8 +294,8 @@ const Calls = struct {
     }
 };
 
-/// A 2,048-row prompt filled through the host under --decode-share 0.5 beside a live decoder; the prompt calls it took.
-fn flagFill(chunk_invariant: bool) !Calls {
+/// The calls that filled a 2,048-row prompt beside a live decoder.
+fn prefillCalls(chunk_invariant: bool, policy: fill.Share.Policy) !Calls {
     clearShareEnv();
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
@@ -307,6 +307,8 @@ fn flagFill(chunk_invariant: bool) !Calls {
     defer core.deinit();
     core.backend.chunk_invariant = chunk_invariant; // the family's declaration, as its backend() gives it
     var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4, .decode_share = 0.5 });
+    host.share.policy = policy;
+    host.share.tokens = 1024;
     defer {
         @import("lane_host_end.zig").closeAll(&host);
         host.stop();
@@ -335,10 +337,64 @@ fn flagFill(chunk_invariant: bool) !Calls {
 }
 
 test "a family that does not declare chunk_invariant ignores the flag's cap: whole steps beside a live decoder" {
-    const gated = try flagFill(false); // Flash Next and Gemma 4 on CUDA (their backend() pins, cuda_cap_test.zig)
+    const gated = try prefillCalls(false, .stock); // Flash Next and Gemma 4 on CUDA (their backend() pins, cuda_cap_test.zig)
     try std.testing.expectEqual(@as(usize, 1), gated.n); // the family's own cut: the whole prompt in one call
     try std.testing.expectEqual(@as(u32, 0), gated.caps[0]);
-    const capped = try flagFill(true); // the control: a declaring family gets the cap through the same host
+    const capped = try prefillCalls(true, .stock); // the control: a declaring family gets the cap through the same host
     try std.testing.expectEqual(@as(usize, 2048 / fill.decode_cap_rows), capped.n);
     for (capped.caps[0..capped.n]) |cap| try std.testing.expectEqual(fill.decode_cap_rows, cap);
+}
+
+test "prefill service: ordered chunks preserve the backend's cut unless it declares chunk invariance" {
+    const gated = try prefillCalls(false, .fcfs);
+    try std.testing.expectEqualSlices(u32, &.{0}, gated.caps[0..gated.n]);
+    const capped = try prefillCalls(true, .fcfs);
+    try std.testing.expectEqualSlices(u32, &.{ 1024, 1024 }, capped.caps[0..capped.n]);
+}
+
+test "prefill service: multiple live decoders preserve defaults and honor an explicit share" {
+    clearShareEnv();
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 4 };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.stepped(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
+    host.share = .{};
+    defer {
+        @import("lane_host_end.zig").closeAll(&host);
+        host.stop();
+    }
+    const Sink = struct {
+        fn event(_: *anyopaque, _: api.Id, _: *const api.Event) void {}
+    };
+    const dec: api.Request = .{ .prompt = &.{ 3, 1, 4, 1 }, .max_tokens = 64, .drafts = false };
+    try host.engine().submit(1, &dec, .{ .ctx = &host, .event = Sink.event });
+    try host.engine().submit(2, &dec, .{ .ctx = &host, .event = Sink.event });
+    try std.testing.expect(host.admitOne());
+    try std.testing.expect(host.admitOne());
+    while (host.filling.items.len > 0) _ = fill.step(&host, 0);
+    try std.testing.expectEqual(@as(usize, 2), fill.runnable(&host));
+    const prompt: [2048]u32 = @splat(3);
+    const long_req: api.Request = .{ .prompt = &prompt, .max_tokens = 8, .drafts = false };
+    try host.engine().submit(3, &long_req, .{ .ctx = &host, .event = Sink.event });
+    try std.testing.expect(host.admitOne());
+    fill.run(&host);
+    try std.testing.expectEqual(@as(i64, 0), host.share.debt_ns);
+    host.share.p = 1.0 / 3.0;
+    fill.run(&host);
+    try std.testing.expect(host.share.debt_ns > 0);
+    try std.testing.expect(!fill.due(&host));
+    const after_first = host.filling.items[0].stream.fill_at.load(.monotonic);
+    fill.run(&host);
+    try std.testing.expectEqual(after_first, host.filling.items[0].stream.fill_at.load(.monotonic));
+    host.share.rounded(host.share.debt_ns);
+    try std.testing.expect(fill.due(&host));
+    host.share.env_share = true;
+    host.share.p = 1;
+    fill.run(&host);
+    try std.testing.expectEqual(@as(i64, 0), host.share.debt_ns);
 }

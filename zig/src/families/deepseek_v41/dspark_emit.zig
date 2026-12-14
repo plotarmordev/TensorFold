@@ -90,6 +90,7 @@ const Ds = struct {
         const w = "dspark.main_proj";
         const D: i64 = d.cfg().hidden;
         const K: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * D;
+        if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, K, D, y);
         const k2: i64 = try e.w.k2(w);
         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, K });
         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{K}), xh });
@@ -244,7 +245,7 @@ const Ds = struct {
         if (e.kvNormStoreOn()) try d.normStore(kv, L, true) else try d.store(kvn, L, true);
         const r = try d.ring(L, false);
         const W: i64 = cf.window;
-        const rows_scr = n * 5 * H;
+        const rows_scr = n * 5 * dk.ops.attn.scratchHeads(H);
         const o = try e.buf("L.o", .{}, .bf16, &.{ n, H, hd });
         try e.ext("tf_dsv41_attn_cuda_v1.attn", &.{
             qr,                                                       r[0],

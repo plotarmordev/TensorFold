@@ -45,7 +45,7 @@ pub const Support = struct {
 };
 
 /// The release fatbins' SMs (zig/build/cuda.zig's release_sms), assumed for a build that does not record its own.
-pub const release_sms = [_]u32{ 80, 86, 120, 121 };
+pub const release_sms = [_]u32{ 80, 86, 110, 120, 121 };
 
 /// Whether SASS for one of `sms` runs on an `sm` GPU: the same SM, or below sm_90 a lower minor of the same major.
 pub fn covers(sms: []const u32, sm: u32) bool {
@@ -237,7 +237,7 @@ pub fn refusal(a: Allocator, s: Support, model_type: []const u8) !?[]const u8 {
 
 pub const Verdict = enum { fits, too_large, not_here, not_served };
 
-/// A checkpoint of `model_type` with `bytes` on disk: served by this build, its family runs here, it fits the budget.
+/// A `model_type` checkpoint holding `bytes` in GPU memory: served by this build, runs here, fits the budget.
 pub fn fit(s: Support, families: []const Family, model_type: []const u8, bytes: u64) Verdict {
     if (!has(families, model_type)) return .not_served;
     if (s.backend == null) return .not_here;

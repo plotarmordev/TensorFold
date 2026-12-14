@@ -11,6 +11,7 @@ pub const engine = @import("engine.zig");
 pub const residency = @import("residency.zig");
 pub const ep = @import("ep.zig");
 pub const slots = @import("slots.zig");
+pub const slot_masks = @import("slot_masks.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const pool = @import("pool.zig");
 pub const pool_size = @import("pool_size.zig");
@@ -56,7 +57,7 @@ test {
     _ = @import("../../core/moe_route.zig");
     _ = @import("../../core/affine_mm.zig");
     _ = @import("../../core/hc.zig");
-    _ = @import("../../core/paced_read.zig");
+    _ = @import("engine_api").paced_read;
     _ = @import("../../core/copy_index.zig");
     _ = @import("attn_check.zig");
     _ = @import("eh_check.zig");
@@ -100,4 +101,6 @@ test {
     _ = metal_dflash_same;
     _ = metal_dflash_inline;
     _ = metal_dflash_head_depth;
+    _ = @import("draft_head_q4.zig");
+    _ = @import("mtp_opt_test.zig");
 }

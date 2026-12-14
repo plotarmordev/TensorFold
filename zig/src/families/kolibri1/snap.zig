@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const fwd = @import("forward.zig");
+const pool_row = @import("pool.zig").row_bytes;
 const Blob = @import("core").kv_prompts.Blob;
 
 /// A kept state: full layers' keys [from, at), then each sliding layer's window; [0, from) is the store's pages.
@@ -29,8 +30,18 @@ fn rowBytes(m: *const fwd.Model) usize {
 /// Bytes a state at `at` copies, its full layers' positions below `from` held as pages.
 pub fn bytes(m: *const fwd.Model, at: usize, from: usize) u64 {
     var n: usize = 0;
-    for (m.c.full[0..m.c.layers]) |full| n += 2 * (if (full) at - from else tail(m, at));
-    return n * rowBytes(m);
+    for (m.c.full[0..m.c.layers], m.c.kv_from[0..m.c.layers]) |full, from_| if (from_ == null) {
+        n += 2 * (if (full) at - from else tail(m, at));
+    };
+    return n * rowBytes(m) + poolBytes(m, at);
+}
+
+/// A pool's state at `at` per key owner: the open block's ring rows, then each closed summary (`pool_row` bytes each).
+fn poolBytes(m: *const fwd.Model, at: usize) usize {
+    const p = (m.ix orelse return 0).pool orelse return 0;
+    var n: usize = 0;
+    for (p.owned) |o| n += @intFromBool(o);
+    return n * (at % p.block + at / p.block) * pool_row;
 }
 
 /// Each layer's cache, K then V, and positions [first, at) of `slot` (full: from `from`), one copy a run, in order.
@@ -39,6 +50,7 @@ fn each(m: *const fwd.Model, slot: usize, at: usize, from: usize, ctx: anytype, 
     const rb = rowBytes(m);
     var off: usize = 0;
     for (0..m.c.layers) |i| for ([_][]u64{ m.k, m.v }) |cache| {
+        if (m.c.kv_from[i] != null) continue; // its source's cache, kept once there
         const full = m.c.full[i];
         if (full and m.paged) { // pages: p in page p / page_tokens of the slot's row, a copy a run within one
             var p: usize = from;
@@ -62,6 +74,15 @@ fn each(m: *const fwd.Model, slot: usize, at: usize, from: usize, ctx: anytype, 
             off += run * rb;
             p += run;
         }
+    };
+    const pool = (m.ix orelse return).pool orelse return;
+    for (pool.owned, 0..) |own, o| if (own) { // the open block's keys as written, then the closed blocks' summaries
+        const open = at % pool.block;
+        if (open > 0) try f(ctx, pool.ring[o] + (slot * pool.ring_rows + (at - open) % pool.ring_rows) * pool_row, off, open * pool_row);
+        off += open * pool_row;
+        const closed = at / pool.block;
+        if (closed > 0) try f(ctx, pool.sums[o] + slot * pool.blocks_a_slot * pool_row, off, closed * pool_row);
+        off += closed * pool_row;
     };
 }
 
@@ -100,7 +121,7 @@ fn regions(m: *const fwd.Model) usize {
 
 fn fullLayer(m: *const fwd.Model, j: usize) usize {
     var n: usize = 0;
-    for (0..m.c.layers) |i| if (m.c.full[i]) {
+    for (0..m.c.layers) |i| if (m.c.full[i] and m.c.kv_from[i] == null) {
         if (n == j) return i;
         n += 1;
     };
@@ -157,6 +178,7 @@ test "a state holds full layers' positions and each sliding ring's window, wrapp
     m.context = 64;
     m.ring = 8;
     m.paged = false;
+    m.ix = null;
     m.k = &k;
     m.v = &v;
     const rb = 256;
@@ -185,6 +207,7 @@ test "a paged state takes a full layer's positions through the slot's pages, a r
     m.context = 3 * fwd.page_tokens;
     m.ring = 8;
     m.paged = true;
+    m.ix = null;
     m.ids = &ids;
     m.k = &k;
     m.v = &v;

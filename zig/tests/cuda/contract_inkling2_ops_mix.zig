@@ -4,17 +4,19 @@ const cuda = @import("cuda");
 const core = @import("core");
 const rig_ = @import("contract_rig.zig");
 const ref = @import("contract_inkling2_ops_ref.zig");
-const M = @import("contract_inkling2_model.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
 const Iv = ref.Iv;
 const Sums = ref.Sums;
 const ops = ref.ops;
+const small_hidden = ref.hidden;
+const mini_hidden = 2304;
+/// The widest row tf_ink2_mix_reg takes (ops.mix_reg_width); one column block wider goes to tf_ink2_mix.
+const reg_widest = ops.mix_reg_width;
 
-
-/// forward.zig's mixes: attention's (q, k and v queries, bf16 stream), the MLP's (fp32 residual), layer 0's (no query).
-pub const Form = enum { attn, mlp, first };
+/// The mixes: attention's (q, k, v queries), the MLP's (fp32 residual), layer 0's, a message role's (fp32, no query).
+pub const Form = enum { attn, mlp, first, message };
 
 /// The served kernel, or the control: tf_ink2_mix_rows told one completed block fewer than its rows hold.
 pub const Fault = enum { none, short };
@@ -28,38 +30,72 @@ fn depth(s: c.Shape) usize {
     return ref.blockDepth(s.n, 512);
 }
 
-/// A width's served calls: wide, decode, and layer 0's of each (comptime arrays: a spec outlives the call).
-fn servedAt(comptime C: usize) [4][]const c.Shape {
-    return .{
-        &.{ .{ .rows = 17, .n = C, .k = 9 }, .{ .rows = 64, .n = C, .k = 5 }, .{ .rows = 2048, .n = C, .k = 9 }, .{ .rows = 128, .n = C, .k = 1 }, .{ .rows = 32, .n = C, .k = 2 } },
-        &.{ .{ .rows = 1, .n = C, .k = 9 }, .{ .rows = 16, .n = C, .k = 9 }, .{ .rows = 8, .n = C, .k = 5 }, .{ .rows = 2, .n = C, .k = 1 }, .{ .rows = 4, .n = C, .k = 2 } },
-        &.{ .{ .rows = 17, .n = C, .k = 1 }, .{ .rows = 2048, .n = C, .k = 1 }, .{ .rows = 64, .n = C, .k = 1 } },
-        &.{ .{ .rows = 1, .n = C, .k = 1 }, .{ .rows = 16, .n = C, .k = 1 }, .{ .rows = 5, .n = C, .k = 1 } },
+/// 9..16 rows x 2..9 sources x Mini's and the widest register width: 128 calls, each its own seed.
+const probe_shapes = blk: {
+    var out: [128]c.Shape = undefined;
+    for (0..8) |r| for (0..8) |k| for (0..2) |w| {
+        out[(r * 8 + k) * 2 + w] = .{ .rows = 9 + r, .n = if (w == 0) mini_hidden else reg_widest, .k = 2 + k };
+    };
+    break :blk out;
+};
+
+pub const probe_name = "inkling2 ops tf_ink2_mix_reg attention, 128 seeded decode calls (bf16 order probe)";
+/// The probe's call 6 (9x2304, 4 blocks): its inputs flip a bf16 output when the per-thread column order reverses.
+fn witnessSeed() u64 {
+    return std.hash.Wyhash.hash(0x6b63, probe_name) + 6; // gates.runAll's seed for the probe, plus the call's index
+}
+const witness_shape = [_]c.Shape{.{ .rows = 9, .n = mini_hidden, .k = 5 }};
+
+/// Exhaustive spec label per mix Form so adding a Form variant cannot out-of-bounds index a name table.
+fn mixName(f: Form, narrow: bool, reg: bool) []const u8 {
+    if (reg) return switch (f) {
+        .attn => "inkling2 ops tf_ink2_mix_reg attention (3 queries, bf16 stream)",
+        .mlp => "inkling2 ops tf_ink2_mix_reg MLP (1 query, fp32 residual)",
+        .first => "inkling2 ops tf_ink2_mix_reg layer 0 (no query)",
+        .message => "inkling2 ops tf_ink2_mix_reg message role (fp32 state, no query)",
+    };
+    return if (narrow) switch (f) {
+        .attn => "inkling2 ops tf_ink2_mix attention (3 queries, bf16 stream)",
+        .mlp => "inkling2 ops tf_ink2_mix MLP (1 query, fp32 residual)",
+        .first => "inkling2 ops tf_ink2_mix layer 0 (no query)",
+        .message => "inkling2 ops tf_ink2_mix message role (fp32 state, no query)",
+    } else switch (f) {
+        .attn => "inkling2 ops tf_ink2_mix_rows attention (3 queries, bf16 stream)",
+        .mlp => "inkling2 ops tf_ink2_mix_rows MLP (1 query, fp32 residual)",
+        .first => "inkling2 ops tf_ink2_mix_rows layer 0 (no query)",
+        .message => "inkling2 ops tf_ink2_mix_rows message role (fp32 state, no query)",
     };
 }
 
 /// Rows x hidden x blocks (completed blocks + the partial): mix_rows takes calls of more than 16 rows, mix the rest.
-pub fn mixSpec(f: Form, narrow: bool, fault: Fault, mini: bool) c.Spec {
-    const all = if (mini) servedAt(M.mini.hidden) else servedAt(M.small.hidden);
-    const wide = all[0];
-    const decode = all[1];
-    const one = all[2];
-    const one_decode = all[3];
-    const names = [2][3][]const u8{
-        .{ "inkling2 ops tf_ink2_mix_rows attention (3 queries, bf16 stream)", "inkling2 ops tf_ink2_mix_rows MLP (1 query, fp32 residual)", "inkling2 ops tf_ink2_mix_rows layer 0 (no query)" },
-        .{ "inkling2 ops tf_ink2_mix attention (3 queries, bf16 stream)", "inkling2 ops tf_ink2_mix MLP (1 query, fp32 residual)", "inkling2 ops tf_ink2_mix layer 0 (no query)" },
-    };
+pub fn mixSpec(f: Form, narrow: bool, reg: bool, fault: Fault, probe: bool, witness: bool) c.Spec {
+    const wide = &[_]c.Shape{ .{ .rows = 17, .n = small_hidden, .k = 9 }, .{ .rows = 64, .n = small_hidden, .k = 5 }, .{ .rows = 2048, .n = small_hidden, .k = 9 }, .{ .rows = 128, .n = small_hidden, .k = 1 }, .{ .rows = 32, .n = small_hidden, .k = 2 }, .{ .rows = 17, .n = mini_hidden, .k = 5 }, .{ .rows = 64, .n = mini_hidden, .k = 3 }, .{ .rows = 2048, .n = mini_hidden, .k = 5 }, .{ .rows = 128, .n = mini_hidden, .k = 1 }, .{ .rows = 32, .n = mini_hidden, .k = 2 } };
+    const decode = &[_]c.Shape{ .{ .rows = 1, .n = small_hidden, .k = 9 }, .{ .rows = 16, .n = small_hidden, .k = 9 }, .{ .rows = 8, .n = small_hidden, .k = 5 }, .{ .rows = 2, .n = small_hidden, .k = 1 }, .{ .rows = 4, .n = small_hidden, .k = 2 }, .{ .rows = 1, .n = mini_hidden, .k = 5 }, .{ .rows = 16, .n = mini_hidden, .k = 5 }, .{ .rows = 8, .n = mini_hidden, .k = 3 }, .{ .rows = 2, .n = mini_hidden, .k = 1 }, .{ .rows = 4, .n = mini_hidden, .k = 2 } };
+    const one = &[_]c.Shape{ .{ .rows = 17, .n = small_hidden, .k = 1 }, .{ .rows = 2048, .n = small_hidden, .k = 1 }, .{ .rows = 64, .n = small_hidden, .k = 1 }, .{ .rows = 17, .n = mini_hidden, .k = 1 }, .{ .rows = 2048, .n = mini_hidden, .k = 1 }, .{ .rows = 64, .n = mini_hidden, .k = 1 } };
+    const one_decode = &[_]c.Shape{ .{ .rows = 1, .n = small_hidden, .k = 1 }, .{ .rows = 16, .n = small_hidden, .k = 1 }, .{ .rows = 5, .n = small_hidden, .k = 1 }, .{ .rows = 1, .n = mini_hidden, .k = 1 }, .{ .rows = 16, .n = mini_hidden, .k = 1 }, .{ .rows = 5, .n = mini_hidden, .k = 1 } };
+    // tf_ink2_mix_reg: Mini's decode rows (at most ink.ops.mix_reg_width columns), up to 8 completed blocks
+    const reg_decode = &[_]c.Shape{ .{ .rows = 1, .n = mini_hidden, .k = 9 }, .{ .rows = 4, .n = mini_hidden, .k = 5 }, .{ .rows = 16, .n = mini_hidden, .k = 9 }, .{ .rows = 8, .n = mini_hidden, .k = 3 }, .{ .rows = 2, .n = mini_hidden, .k = 1 }, .{ .rows = 1, .n = mini_hidden, .k = 2 }, .{ .rows = 3, .n = reg_widest, .k = 9 }, .{ .rows = 1, .n = reg_widest, .k = 1 } };
+    const reg_one = &[_]c.Shape{ .{ .rows = 1, .n = mini_hidden, .k = 1 }, .{ .rows = 16, .n = mini_hidden, .k = 1 }, .{ .rows = 5, .n = mini_hidden, .k = 1 }, .{ .rows = 2, .n = reg_widest, .k = 1 } };
     var s: c.Spec = .{
-        .name = M.namedAt(&(names[0] ++ names[1]), @as(usize, @intFromBool(narrow)) * 3 + @backingInt(f), mini),
+        .name = mixName(f, narrow, reg),
         .accum = .f32,
         .depth = depth,
         .out = .bf16,
         .served = if (f == .first) (if (narrow) one_decode else one) else if (narrow) decode else wide,
     };
-    if (narrow) s.replaces = "tf_ink2_mix_rows";
+    if (reg) s.served = if (f == .first) reg_one else reg_decode;
+    if (probe) {
+        s.name = probe_name;
+        s.served = &probe_shapes;
+    }
+    if (witness) {
+        s.name = "inkling2 ops tf_ink2_mix_reg attention, the order probe's call 6 pinned (9x2304x5)";
+        s.served = &witness_shape;
+    }
+    if (narrow or reg) s.replaces = "tf_ink2_mix_rows";
     if (fault == .short) {
-        s.name = M.named("control: inkling2 ops tf_ink2_mix_rows MLP told one completed block fewer", mini);
-        s.served = wide[0..2];
+        s.name = if (reg) "control: inkling2 ops tf_ink2_mix_reg MLP told one completed block fewer" else "control: inkling2 ops tf_ink2_mix_rows MLP told one completed block fewer";
+        s.served = if (reg) reg_decode[0..2] else wide[0..2];
     }
     return s;
 }
@@ -69,8 +105,13 @@ pub const Mix = struct {
     kern: *const ops.Kernels,
     form: Form,
     narrow: bool = false,
+    /// tf_ink2_mix_reg (Mini's decode width), against tf_ink2_mix_rows' bytes like the narrow mix
+    reg: bool = false,
+    /// Many seeded calls: an order change flips about one bf16 output in 10^6 (a reversed RMS sum: 25 of 200 calls)
+    probe: bool = false,
+    /// The probe's red call under a reversed order, its inputs pinned (witnessSeed) whatever the sweep becomes
+    witness: bool = false,
     fault: Fault = .none,
-    mini: bool = false,
     shape: c.Shape = undefined,
     blocks: []u16 = &.{}, // [n_blocks][rows][C]
     part: []f32 = &.{}, // [rows][C], bf16 values when the form's partial is bf16
@@ -82,7 +123,7 @@ pub const Mix = struct {
     pub const sums = {};
 
     pub fn spec(self: *const Mix) c.Spec {
-        return mixSpec(self.form, self.narrow, self.fault, self.mini);
+        return mixSpec(self.form, self.narrow, self.reg, self.fault, self.probe, self.witness);
     }
 
     pub fn control(self: *const Mix) ?g.Gate {
@@ -100,20 +141,22 @@ pub const Mix = struct {
         self.norm = &.{};
     }
 
-    fn width(self: *const Mix) usize {
-        return if (self.mini) M.mini.hidden else M.small.hidden;
+    fn bf16Part(self: *const Mix) bool {
+        return self.form != .mlp and self.form != .message;
     }
 
-    fn bf16Part(self: *const Mix) bool {
-        return self.form != .mlp;
+    fn queried(self: *const Mix) bool {
+        return self.form != .first and self.form != .message;
     }
 
     /// Values in [-2, 2) with one in 61 eight times larger, queries in [-1, 1); stress: integers in [-16, 16].
-    pub fn prepare(self: *Mix, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
-        const C = self.width();
-        if (shape.rows == 0 or shape.n != C or shape.k < 1 or shape.k > ops.max_blocks + 1) return false;
+    pub fn prepare(self: *Mix, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, seeded: std.Random) !bool {
+        var pinned = std.Random.DefaultPrng.init(witnessSeed());
+        const rng = if (self.witness) pinned.random() else seeded;
+        if (shape.rows == 0 or (shape.n != small_hidden and shape.n != mini_hidden and shape.n != reg_widest) or shape.k < 1 or shape.k > ops.max_blocks + 1) return false;
         self.free(a);
         self.shape = shape;
+        const C = self.shape.n;
         const rows = self.shape.rows;
         const nb = shape.k - 1;
         const q = nq(self.form);
@@ -142,10 +185,10 @@ pub const Mix = struct {
             for (h, self.part) |*d, v| d.* = c.toBf16(v);
             m.partial = try ref.input(rig, h);
         } else m.partial = try ref.input(rig, self.part);
-        if (self.form != .first) m.query = try ref.input(rig, self.query);
+        if (self.queried()) m.query = try ref.input(rig, self.query);
         for (0..q) |j| m.norm[j] = try ref.input(rig, self.norm[j * C ..][0..C]);
         m.out = try rig.output(q * rows * C * 2);
-        if (self.narrow) self.base = try rig.scratch(q * rows * C * 2);
+        if (self.narrow or self.reg) self.base = try rig.scratch(q * rows * C * 2);
         self.args = m;
         return true;
     }
@@ -159,7 +202,7 @@ pub const Mix = struct {
     pub fn run(self: *Mix, rig: *rig_.Rig) !void {
         var m = self.args;
         if (self.fault == .short) m.n_blocks -= 1;
-        try launch(if (self.narrow) self.kern.mix else self.kern.mix_rows, m, rig.s);
+        try launch(if (self.reg) self.kern.mix_reg else if (self.narrow) self.kern.mix else self.kern.mix_rows, m, rig.s);
     }
 
     /// tf_ink2_mix_rows on the same inputs.
@@ -171,7 +214,8 @@ pub const Mix = struct {
     }
 
     pub fn count(self: *const Mix) usize {
-        return nq(self.form) * self.shape.rows * self.shape.n;
+        const C = self.shape.n;
+        return nq(self.form) * self.shape.rows * C;
     }
 
     fn at(self: *const Mix, j: usize, r: usize, col: usize) f64 {
@@ -197,7 +241,7 @@ pub const Mix = struct {
         for (0..rows) |r| {
             var rr: [ops.max_blocks + 1]Iv = undefined;
             var w: [ops.max_queries][ops.max_blocks + 1]Iv = undefined;
-            if (self.form != .first) {
+            if (self.queried()) {
                 for (0..n) |j| {
                     for (terms, 0..) |*t, col| t.* = Iv.of(self.at(j, r, col)).mul(Iv.of(self.at(j, r, col)));
                     rr[j] = ref.rms(s.sum(terms, d, scratch), C, 1e-6);
@@ -211,7 +255,7 @@ pub const Mix = struct {
             for (0..q) |qi| {
                 const hq = h[qi * C ..][0..C];
                 for (hq, 0..) |*v, col| {
-                    if (self.form == .first) {
+                    if (!self.queried()) {
                         v.* = Iv.of(self.at(n - 1, r, col));
                         continue;
                     }
@@ -219,7 +263,7 @@ pub const Mix = struct {
                     for (0..n) |j| acc = acc.add(w[qi][j].mul(Iv.of(self.at(j, r, col)).mul(rr[j])));
                     v.* = acc;
                 }
-                const st: Sums = if (self.form == .first) s else ref.later(s);
+                const st: Sums = if (!self.queried()) s else ref.later(s);
                 for (terms, hq) |*t, v| t.* = ref.sq(v).mul(Iv.of(1));
                 const rq = ref.rms(st.sum(terms, d, scratch), C, ref.eps);
                 for (out[(qi * rows + r) * C ..][0..C], hq, self.norm[qi * C ..][0..C]) |*o, v, nw| o.* = Iv.of(ref.bf(nw)).mul(v.mul(rq)).bf();
@@ -262,4 +306,15 @@ test "mix normalizes each FP32 query term before reduction and scales after its 
     const old = raw_dot * inv * inverse_root_h;
     try std.testing.expectEqual(@as(u32, 0xbfbffffb), @as(u32, @bitCast(scaled)));
     try std.testing.expectEqual(@as(u32, 0xbfbffffa), @as(u32, @bitCast(old)));
+}
+
+test "mixSpec: covers every Form across mix_rows, mix and mix_reg without bounds traps" {
+    for ([_]Form{ .attn, .mlp, .first, .message }) |form| {
+        for ([_]bool{ false, true }) |narrow| {
+            const s = mixSpec(form, narrow, false, .none, false, false);
+            try std.testing.expect(s.name.len > 0);
+        }
+        const rs = mixSpec(form, false, true, .none, false, false);
+        try std.testing.expect(rs.name.len > 0);
+    }
 }

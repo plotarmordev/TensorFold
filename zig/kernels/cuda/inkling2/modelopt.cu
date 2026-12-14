@@ -2,52 +2,9 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "experts.cuh"
+#include "modelopt_decode.cuh"
 
 namespace ink2o {
-
-struct Weight {
-  const uint8_t* codes;
-  const uint8_t* scales;
-  const float* amax;
-  const float* den;
-  long long E, N, K;
-  int G, format, row0, row_step;
-};
-
-__device__ __forceinline__ float e2m1(uint32_t n) {
-  const uint32_t s = (n & 8) ? 0x80000000u : 0;
-  const uint32_t e = (n >> 1) & 3, m = n & 1;
-  if (!e) return __uint_as_float(s | (m ? 0x3f000000u : 0));
-  return __uint_as_float(s | ((e + 126) << 23) | (m << 22));
-}
-
-__device__ __forceinline__ float e4m3(uint32_t n) {
-  const uint32_t s = (n & 128) ? 0x80000000u : 0;
-  const uint32_t e = (n >> 3) & 15, m = n & 7;
-  if (e == 15 && m == 7) return __uint_as_float(s | 0x7fc00000u);
-  if (!e) return (s ? -1.f : 1.f) * (float)m * 0.001953125f;
-  return __uint_as_float(s | ((e + 120) << 23) | (m << 20));
-}
-
-__device__ __forceinline__ float e8m0(uint32_t n) {
-  if (n == 0) return 0x1p-127f;
-  return __uint_as_float(n << 23);
-}
-
-__device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
-__device__ __forceinline__ uint32_t pair(float lo, float hi) {
-  return __bfloat16_as_ushort(__float2bfloat16_rn(lo)) | (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(hi)) << 16;
-}
-
-// An NVFP4 expert's outer factor: the same quotient every element of expert e used to recompute.
-__device__ __forceinline__ float outer_of(const Weight& w, long long e) {
-  return w.format ? 0.f : __fdiv_rn(bf(__ldg(w.amax + e)), bf(__ldg(w.den)));
-}
-
-// A half-fragment's stored bytes: columns col..col+3 and col+16..col+19 of one row, their two scale bytes.
-struct Raw {
-  uint32_t lo, hi, sc;
-};
 
 constexpr int kDecodeTiles = 1;  // n8 tiles a decode warp (modelopt.zig decode_columns = 8 x this); prompt: NTW
 constexpr int kRowBytes = 144;  // a staged row: 128 code bytes + 16, so the 8 rows a load touches use distinct banks
@@ -125,32 +82,6 @@ __device__ __forceinline__ Raw staged(const Weight& w, const uint8_t* codes, con
     r.sc = scales[lr * 16 + 2 * gg] | (uint32_t)scales[lr * 16 + 2 * gg + 1] << 8;
   }
   return r;
-}
-
-// Eight BF16 weights in experts_bf16.cu's fragment layout: each the checkpoint's per-element product, rounded alike.
-__device__ __forceinline__ uint4 decode(const Weight& w, const Raw& r, float outer) {
-  float v[8];
-  if (w.format) {
-    const float s0 = e8m0(r.sc & 255), s1 = e8m0(r.sc >> 8);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      v[i] = __fmul_rn(e4m3((r.lo >> (8 * i)) & 255), s0);
-      v[4 + i] = __fmul_rn(e4m3((r.hi >> (8 * i)) & 255), s1);
-    }
-  } else {
-    const float s0 = e4m3(r.sc & 255), s1 = e4m3(r.sc >> 8);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      v[i] = __fmul_rn(__fmul_rn(e2m1((r.lo >> (4 * i)) & 15), s0), outer);
-      v[4 + i] = __fmul_rn(__fmul_rn(e2m1((r.hi >> (4 * i)) & 15), s1), outer);
-    }
-  }
-  uint4 o;
-  o.x = pair(v[0], v[1]);
-  o.y = pair(v[2], v[3]);
-  o.z = pair(v[4], v[5]);
-  o.w = pair(v[6], v[7]);
-  return o;
 }
 
 // experts.cuh's bf16 epilogue for NT n8 tiles; with `up`, w13 rows: even to gate[col / 2], odd to up[col / 2].
@@ -317,48 +248,157 @@ __device__ __forceinline__ void combine(const int32_t* __restrict__ pick, const 
   out[i] = __float2bfloat16_rn(total);
 }
 
+// 1 warp (32 threads) x 2 cols = 64 cols/CTA, sorting active slots once/CTA with identical ascending-expert rounding.
+__device__ __forceinline__ void combine_v2(const int32_t* __restrict__ pick, const float* __restrict__ wts,
+                                           const __nv_bfloat16* __restrict__ ey, __nv_bfloat16* __restrict__ out,
+                                           int rows, int hidden, int slots, int experts) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  __shared__ int order[32];
+  __shared__ float wt[32];
+  __shared__ int count;
+  if (threadIdx.x == 0) {
+    uint32_t seen = 0;
+    int n_out = 0;
+    for (int n = 0; n < slots; ++n) {
+      int best = -1;
+      int32_t id = 0;
+      for (int s = 0; s < slots; ++s) {
+        if (seen & (1u << s)) continue;
+        const int32_t expert = pick[r * slots + s];
+        if (expert < 0 || expert >= experts) continue;
+        if (best < 0 || expert < id) {
+          best = s;
+          id = expert;
+        }
+      }
+      if (best < 0) break;
+      seen |= 1u << best;
+      const int pair = r * slots + best;
+      order[n_out] = pair;
+      wt[n_out] = __ldg(wts + pair);
+      ++n_out;
+    }
+    count = n_out;
+  }
+  __syncwarp();
+  const int h0 = (blockIdx.y * 32 + threadIdx.x) * 2;
+  if (h0 + 1 >= hidden) return;
+  float total0 = 0.f, total1 = 0.f;
+  const int n_active = count;
+  for (int k = 0; k < n_active; ++k) {
+    const size_t base = static_cast<size_t>(order[k]) * hidden + h0;
+    const float2 fv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ey + base));
+    const float wk = wt[k];
+    total0 = __fadd_rn(total0, __fmul_rn(wk, fv.x));
+    total1 = __fadd_rn(total1, __fmul_rn(wk, fv.y));
+  }
+  *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r) * hidden + h0) =
+      __floats2bfloat162_rn(total0, total1);
+}
+
 } // namespace ink2o
 
+#include "modelopt_prompt.cuh"
+
 // Pair indices are row * slots + slot. Items hold a physical expert ID, a global member offset and a count.
+namespace ink2o {
+constexpr int kPlanExperts = 512; // modelopt.zig's max_experts; run() refuses more
+constexpr int kPlanBatch = 8;     // picks a lane loads before the warp walks them in pair order
+
+// Each lane's expert in this pair (-1: none), the lanes sharing it, and the warp's count of earlier same-expert lanes.
+struct Peer {
+  int e;
+  unsigned peers;
+  int rank;
+};
+
+__device__ __forceinline__ Peer peer(int e, int experts) {
+  const int lane = threadIdx.x;
+  const int id = (e >= 0 && e < experts) ? e : -1;
+  const unsigned peers = __match_any_sync(0xffffffffu, id);
+  return {id, peers, __popc(peers & ((1u << lane) - 1u))};
+}
+
+// Walk pairs in ascending order 32 at a time; `scatter` writes members at at[e] + rank, else at[e] counts.
+__device__ __forceinline__ void walk(const int32_t* pick, int pairs, int experts, int* at, int* members, bool scatter) {
+  const int lane = threadIdx.x;
+  for (int base = 0; base < pairs; base += 32 * kPlanBatch) {
+    int e[kPlanBatch];
+#pragma unroll
+    for (int b = 0; b < kPlanBatch; ++b) {
+      const int pair = base + 32 * b + lane;
+      e[b] = pair < pairs ? __ldg(pick + pair) : -1;
+    }
+#pragma unroll
+    for (int b = 0; b < kPlanBatch; ++b) {
+      const Peer p = peer(e[b], experts);
+      const int first = p.e >= 0 ? at[p.e] : 0;
+      if (scatter && p.e >= 0) members[first + p.rank] = base + 32 * b + lane;
+      __syncwarp();
+      if (p.e >= 0 && p.rank == 0) at[p.e] = first + __popc(p.peers);
+      __syncwarp();
+    }
+  }
+}
+} // namespace ink2o
+
+// One warp: per-expert counts, an exclusive scan for member and item offsets, then each pair scattered in pair order.
 extern "C" __global__ void __launch_bounds__(32) tf_ink2moe_plan(const int32_t* __restrict__ pick,
     int* __restrict__ items, int* __restrict__ members, int* __restrict__ item_count,
     int rows, int slots, int experts, int tile) {
-  if (blockIdx.x || threadIdx.x) return;
+  __shared__ int at[ink2o::kPlanExperts];
+  if (blockIdx.x) return;
+  const int lane = threadIdx.x;
   const int pairs = rows * slots;
-  int used = 0, at = 0;
-  for (int e = 0; e < experts; ++e) {
-    const int first = used;
-    for (int pair = 0; pair < pairs; ++pair) {
-      if (pick[pair] == e) members[used++] = pair;
+  for (int e = lane; e < experts; e += 32) at[e] = 0;
+  __syncwarp();
+  ink2o::walk(pick, pairs, experts, at, members, false);
+  int used = 0, made = 0;
+  for (int e0 = 0; e0 < experts; e0 += 32) {
+    const int e = e0 + lane;
+    const int count = e < experts ? at[e] : 0;
+    const int chunks = (count + tile - 1) / tile;
+    int m = count, c = chunks;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int pm = __shfl_up_sync(0xffffffffu, m, d), pc = __shfl_up_sync(0xffffffffu, c, d);
+      if (lane >= d) m += pm, c += pc;
     }
-    const int count = used - first;
-    for (int off = 0; off < count; off += tile) {
-      items[3 * at] = e;
-      items[3 * at + 1] = first + off;
-      items[3 * at + 2] = (count - off < tile) ? count - off : tile;
-      ++at;
+    const int first = used + m - count, item = made + c - chunks;
+    for (int j = 0; j < chunks; ++j) {
+      items[3 * (item + j)] = e;
+      items[3 * (item + j) + 1] = first + j * tile;
+      items[3 * (item + j) + 2] = min(count - j * tile, tile);
     }
+    if (e < experts) at[e] = first;
+    used += __shfl_sync(0xffffffffu, m, 31);
+    made += __shfl_sync(0xffffffffu, c, 31);
   }
-  *item_count = at;
+  __syncwarp();
+  ink2o::walk(pick, pairs, experts, at, members, true);
+  if (lane == 0) *item_count = made;
 }
 
-#define TF_INK2_MOE(NAME, RT, NT)                                                                                     \
-  extern "C" __global__ void __launch_bounds__(128) NAME(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, \
-      ink2o::Weight w, int KG, int NB, const int* __restrict__ items, const int* __restrict__ item_count,            \
-      const int* __restrict__ members, void* __restrict__ out, int N, int skip) {                                    \
-    ink2o::body<RT, 4, NT>(X, x_stride, slots, w, KG, NB, items, item_count, members, out, N, skip);                   \
-  }
 // Decode: `up` set means the gate and up projections at once over w13's rows in order (row_step 1).
 extern "C" __global__ void __launch_bounds__(128) tf_ink2moe_up(const __nv_bfloat16* __restrict__ X, int x_stride,
     int slots, ink2o::Weight w, int KG, int NB, const int* __restrict__ items, const int* __restrict__ item_count,
     const int* __restrict__ members, void* __restrict__ out, int N, int skip, void* __restrict__ up) {
   ink2o::body<1, 4, ink2o::kDecodeTiles>(X, x_stride, slots, w, KG, NB, items, item_count, members, out, N, skip, up);
 }
-TF_INK2_MOE(tf_ink2moe_prompt_up, 4, NTW)
+extern "C" __global__ void __launch_bounds__(128) tf_ink2moe_prompt_up(const __nv_bfloat16* __restrict__ X,
+    int x_stride, int slots, ink2o::Weight w, int KG, int NB, const int* __restrict__ items,
+    const int* __restrict__ item_count, const int* __restrict__ members, void* __restrict__ out, int N, int skip) {
+  ink2o::body_prompt<8>(X, x_stride, slots, w, KG, NB, items, item_count, members, out, N, skip);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_act(const __nv_bfloat16* g, const __nv_bfloat16* u, __nv_bfloat16* o, int n, float gc, float uc) {
   ink2o::act(g, u, o, n, gc, uc);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine(const int32_t* p, const float* w, const __nv_bfloat16* e,
     __nv_bfloat16* o, int rows, int hidden, int slots, int experts) {
   ink2o::combine(p, w, e, o, rows, hidden, slots, experts);
+}
+extern "C" __global__ void __launch_bounds__(32) tf_ink2moe_combine_v2(const int32_t* p, const float* w, const __nv_bfloat16* e,
+    __nv_bfloat16* o, int rows, int hidden, int slots, int experts) {
+  ink2o::combine_v2(p, w, e, o, rows, hidden, slots, experts);
 }

@@ -25,8 +25,14 @@ pub const Metadata = struct {
     keeps: Ref,
     kept_rows: Ref,
     slot_steps: Ref,
+    flows: ?Ref = null,
 
     pub fn upload(m: Metadata, plan: Plan) !void {
+        if (m.flows) |r| {
+            const bytes = std.mem.sliceAsBytes(plan.flows);
+            if (r.offset > r.buffer.length() or bytes.len > r.buffer.length() - r.offset) return error.ShortGdnMetadata;
+            @memcpy(r.buffer.contents()[r.offset..][0..bytes.len], bytes);
+        }
         inline for (.{ "parents", "windows", "row_slots", "segments", "keeps", "kept_rows", "slot_steps" }) |name| {
             const r = @field(m, name);
             const bytes = std.mem.sliceAsBytes(@field(plan, name));
@@ -52,9 +58,9 @@ pub const Scalars = struct {
     }
 };
 
-pub const DevicePlan = struct { host: Plan, metadata: Metadata };
+pub const DevicePlan = struct { host: Plan, metadata: Metadata, skip_upload: bool = false };
 /// z, a and b in their own rows, or (zba_stride > 0) views into one fused zba row.
-pub const Refs = struct { z: Ref, a: Ref, b: Ref, output: Ref, scalars: Scalars, zba_stride: u32 = 0 };
+pub const Refs = struct { z: Ref, a: Ref, b: Ref, output: Ref, scalars: Scalars, zba_stride: u32 = 0, out_sums: ?@import("quant_gpu.zig").Sums = null };
 
 pub const Pool = struct {
     budget: Budget,
@@ -68,6 +74,7 @@ pub const Pool = struct {
     profiler: ?*profile.Trace = null,
     tree_mode: gdn.TreeMode = .auto,
     residency: ?metal.ResidencySet.Follow = null,
+    myelin_open: ?@import("myelin_open.zig").Hook = null,
 
     pub fn setResident(pool: *Pool, hook: ?metal.ResidencySet.Follow) void {
         if (pool.residency) |f| metal.resident.fields.apply(pool, f, false);
@@ -212,7 +219,7 @@ pub const Pool = struct {
         if (in_place) prepared.b.next_state = prepared.b.state;
         // one row a slot kept in place: its prepare writes the next conv window, so no commit or publication follows
         const step = step_rounds and in_place and !prompt and oneRowSegments(plan.host);
-        try plan.metadata.upload(plan.host);
+        if (!plan.skip_upload) try plan.metadata.upload(plan.host);
         var pre = profile.begin(pool.profiler, input_encoder, .gdn_prepare);
         errdefer pre.cancel();
         if (step) prepared.prepareStep(pre.encoder, pool.kernels.pre_step) else prepared.prepare(pre.encoder);
@@ -360,9 +367,20 @@ pub const Pool = struct {
             .keeps = try refSpan(m.keeps, plan.keeps.len * @sizeOf(abi.Keep)),
             .kept_rows = try refSpan(m.kept_rows, plan.kept_rows.len * 4),
             .slot_steps = try refSpan(m.slot_steps, plan.slot_steps.len * @sizeOf(@import("core").tree_slots.Step)),
+            .flows = if (m.flows) |r| try refSpan(r, plan.flows.len * 4) else null,
         };
         var result = try gdn.Round.init(pool.budget.shape, refs.scalars.kinds, p, plan, b, pool.kernels.pipelines);
+        if (refs.out_sums) |x| {
+            if (p.dv != 128 or pool.kernels.pipelines.post_sums == null or x.stride < p.rows or x.ref.offset % 4 != 0) return error.BadGdnSums;
+            const out = try refSpan(x.ref, ((@as(usize, p.nv) * 2 - 1) * x.stride + p.rows) * 4);
+            inline for (@typeInfo(gdn.Buffers).@"struct".field_names) |name| {
+                const operand = if (comptime std.mem.eql(u8, name, "before") or std.mem.eql(u8, name, "flows")) @field(b, name) else @as(?gdn.Span, @field(b, name));
+                if (operand) |span| if (out.overlaps(span)) return error.AliasedGdnState;
+            }
+        }
+        result.out_sums = refs.out_sums;
         result.tree_mode = pool.tree_mode;
+        result.myelin_open = pool.myelin_open;
         result.p.advance = @intFromBool(pool.advances(plan));
         return result;
     }

@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const sources = @import("inkling2_metal");
+const q4 = @import("draft_head_q4.zig");
 
 pub const hidden: u32 = 2304;
 pub const query_width: u32 = 3072;
@@ -16,6 +17,9 @@ pub const FuseArgs = extern struct { count: u32, stride_rows: u32 };
 pub const PositionArgs = extern struct { base: [8]u32 };
 pub const ContextArgs = extern struct { base: u32, rows: u32, ring: u32 };
 pub const AttentionArgs = extern struct { local: u32, streams: u32, committed: [8]u32, ring: [8]u32, from: [8]u32 };
+pub const UnitsArgs = extern struct { committed: u32, ring: u32, first: u32, chunk: u32, chunks: u32 };
+/// The keys a threadgroup of the tensor-unit attention takes: a multiple of 64.
+pub const units_chunk: u32 = 256;
 pub const KappaArgs = extern struct { rows: u32, stride_s: u32, row_off: u32, streams: u32 };
 pub const TokenArgs = extern struct { token: u32, step: u32, use_held: u32 };
 pub const ResidualArgs = extern struct { init: u32 };
@@ -23,6 +27,7 @@ pub const CountArgs = extern struct { count: u32 };
 pub const BaseArgs = extern struct { rows: u32, vocab: u32 };
 pub const LogitsArgs = extern struct { count: u32, phi_stride: u32, base_stride: u32, streams: u32, step: u32, mode: u32, flags: u32 };
 pub const GroupStat = extern struct { m: f32, l: f32, best_v: f32, best_id: u32 };
+pub const LogitsQ4Args = q4.LogitsArgs;
 
 /// Round through binary32 and nearest-even BF16, returning an exactly representable FP64 value.
 pub fn roundBf16(v: anytype) f64 {
@@ -65,6 +70,7 @@ pub const Kind = enum {
     recurrent,
     base,
     logits,
+    logits_q4,
 
     pub fn symbol(k: Kind) []const u8 {
         return switch (k) {
@@ -79,12 +85,24 @@ pub const Kind = enum {
             .recurrent => "tf_ink2_dspark_recurrent",
             .base => "tf_ink2_dspark_base",
             .logits => "tf_ink2_dspark_logits",
+            .logits_q4 => "tf_ink2_dspark_logits_q4",
         };
     }
 
     pub fn label(k: Kind) []const u8 {
         return switch (k) {
             inline else => |v| std.fmt.comptimePrint("metal inkling2 dspark {s} {s}", .{ @tagName(v), comptime v.symbol() }),
+        };
+    }
+
+    /// Required threadgroup width matching the Metal kernel reservation and host dispatch.
+    pub fn requiredThreads(k: Kind) u32 {
+        return switch (k) {
+            .kappa => 64,
+            .block_qkv, .context_kv => 128,
+            .attention => 768,
+            .logits_q4 => 256,
+            else => 256,
         };
     }
 };
@@ -101,6 +119,7 @@ pub const Pipelines = struct {
     recurrent: mtl.Pipeline,
     base: mtl.Pipeline,
     logits: mtl.Pipeline,
+    logits_q4: mtl.Pipeline,
 
     pub fn load(device: mtl.Device) !Pipelines {
         return loadSource(device, sources.inkling2_dspark);
@@ -119,13 +138,9 @@ pub const Pipelines = struct {
         };
         inline for (@typeInfo(Pipelines).@"struct".field_names, 0..) |name, i| {
             const kind: Kind = @fromBackingInt(@intCast(i));
-            const req_threads: usize = switch (kind) {
-                .block_qkv, .context_kv, .attention => 128,
-                else => 256,
-            };
             @field(out, name) = try mtl.Pipeline.init(device, lib, kind.symbol(), false);
             loaded += 1;
-            if (@field(out, name).maxThreads() < req_threads) return error.DsparkThreads;
+            if (@field(out, name).maxThreads() < kind.requiredThreads()) return error.DsparkThreads;
         }
         return out;
     }
@@ -135,6 +150,36 @@ pub const Pipelines = struct {
         p.* = undefined;
     }
 };
+
+/// The block attention on the tensor units, outside `Pipelines`: a chunk's partial sums, then their fold.
+pub const Units = struct {
+    partials: mtl.Pipeline,
+    merge: mtl.Pipeline,
+
+    pub fn load(device: mtl.Device, text: []const u8) !Units {
+        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        const partials = try mtl.Pipeline.init(device, lib, "tf_ink2_dspark_attn_units", false);
+        errdefer partials.deinit();
+        return .{ .partials = partials, .merge = try mtl.Pipeline.init(device, lib, "tf_ink2_dspark_attn_merge", false) };
+    }
+    pub fn deinit(u: *Units) void {
+        u.merge.deinit();
+        u.partials.deinit();
+        u.* = undefined;
+    }
+};
+
+/// The first key a block reads and the chunks its retained context spans.
+pub fn unitsSpan(committed: u32, local: bool, from: u32) struct { first: u32, chunks: u32 } {
+    const first = @max(from, if (local and committed > 1024) committed - 1024 else 0);
+    return .{ .first = first, .chunks = if (committed == first) 0 else (committed - 1) / units_chunk - first / units_chunk + 1 };
+}
+
+/// The partial store a block's attention needs: a float pair and 128 sums a (row, head) and chunk.
+pub fn unitsBytes(chunks: usize) usize {
+    return 8 * 24 * chunks * (8 + 128 * 4);
+}
 
 fn bind(e: mtl.ComputeEncoder, refs: []const Ref) void {
     for (refs, 0..) |r, slot| e.setBuffer(r.buf, r.off, slot);
@@ -205,6 +250,30 @@ pub fn attend(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, block_k: Ref, 
     e.dispatchGroups(mtl.Size.of(8, n, 1), mtl.Size.of(768, 1, 1));
 }
 
+/// `attend` on the tensor units; `partials` is FP32 scratch of `unitsBytes` of the context's chunks.
+pub fn attendUnits(u: *const Units, e: mtl.ComputeEncoder, q: Ref, block_k: Ref, block_v: Ref, context_k: Ref, context_v: Ref, partials: Ref, out: Ref, committed: u32, ring_capacity: u32, local: bool, from: u32) void {
+    std.debug.assert(ring_capacity > 0 and ring_capacity % 64 == 0 and from <= committed);
+    const span = unitsSpan(committed, local, from);
+    const args = UnitsArgs{ .committed = committed, .ring = ring_capacity, .first = span.first, .chunk = units_chunk, .chunks = span.chunks };
+    const sums = Ref{ .buf = partials.buf, .off = partials.off + 8 * 24 * @as(usize, span.chunks) * 8 };
+    if (span.chunks != 0) {
+        e.setPipeline(u.partials);
+        bind(e, &.{ q, context_k, context_v, sums, partials });
+        e.setValue(args, 5);
+        e.dispatchGroups(mtl.Size.of(span.chunks, 8, 1), mtl.Size.of(64, 1, 1));
+    }
+    mergeUnits(u, e, q, block_k, block_v, partials, out, args);
+}
+
+/// The fold alone: the block's own keys, then the partials of `args.chunks` chunks in order.
+pub fn mergeUnits(u: *const Units, e: mtl.ComputeEncoder, q: Ref, block_k: Ref, block_v: Ref, partials: Ref, out: Ref, args: UnitsArgs) void {
+    const sums = Ref{ .buf = partials.buf, .off = partials.off + 8 * 24 * @as(usize, args.chunks) * 8 };
+    e.setPipeline(u.merge);
+    bind(e, &.{ q, block_k, block_v, sums, partials, out });
+    e.setValue(args, 6);
+    groups(e, 8 * 24, 128);
+}
+
 /// Normalization consumes the FP32 residual sum, independently of the rounded BF16 residual store.
 pub fn residualNorm(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, residual: Ref, weight: Ref, new_residual: Ref, normalized: Ref, rows: u32, init: bool) void {
     std.debug.assert(rows > 0);
@@ -272,5 +341,20 @@ pub fn finalLogits(p: *const Pipelines, e: mtl.ComputeEncoder, base_values: Ref,
         groups(e, (args.count + 255) / 256, 256);
     } else {
         groups(e, args.streams, 256);
+    }
+}
+
+/// Quantized 4-bit/64 unembedding dot rows, delegating to the shared Inkling 2 draft-head helper.
+pub fn logitsQ4(p: *const Pipelines, e: mtl.ComputeEncoder, w: Ref, scales: Ref, biases: Ref, y: Ref, out: Ref, rows: u32, vocabulary_count: u32, k: u32, softcap: bool) void {
+    std.debug.assert(rows > 0 and vocabulary_count > 0 and vocabulary_count <= vocab and k > 0 and k % q4.group_size == 0);
+    q4.dispatch(p.logits_q4, e, w, scales, biases, y, out, rows, vocabulary_count, k, softcap);
+}
+
+/// Dispatch the quantized draft head when enabled, otherwise run BF16 base projection.
+pub fn baseOrQ4(p: *const Pipelines, e: mtl.ComputeEncoder, head: ?*const q4.DraftHeadQ4, unembed: Ref, x: Ref, out: Ref, rows: u32, vocab_n: u32) void {
+    if (head) |h| {
+        q4.tf_ink2_draft_head_q4_logits(p.logits_q4, e, h, x, out, rows, false);
+    } else {
+        base(p, e, unembed, x, out, rows, vocab_n);
     }
 }

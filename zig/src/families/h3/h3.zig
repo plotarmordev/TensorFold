@@ -10,8 +10,8 @@ pub const modulation = @import("modulation.zig");
 pub const schedule = @import("schedule.zig");
 pub const geometry = @import("geometry.zig");
 pub const picture = @import("picture.zig");
-pub const cascade = @import("cascade.zig");
 pub const picture_vae = @import("picture_vae.zig");
+pub const euler = @import("euler.zig");
 
 pub const Tensors = tensors.Tensors;
 pub const Ref = tensors.Ref;
@@ -29,25 +29,18 @@ pub const scale_m = 4;
 pub const gate_m = 5;
 
 /// A block's projections, (N, K) bf16 read in place; in the released layout q holds every head's fused [q, k, v] rows.
-/// A picture's block also binds its int8 operands: `int8`'s w and s into the model's `wq`/`ws` buffers.
-pub const Block = struct { q: Ref, k: Ref, v: Ref, compress: Ref, out: Ref, fc1: Ref, fc2: Ref, norm1: Ref, norm2: Ref, norm_q: Ref, norm_k: Ref, tables: Ref, int8: Int8s };
-pub const Int8 = struct { w: Ref, s: Ref };
-pub const Int8s = struct { q: Int8, out: Int8, fc1: Int8, fc2: Int8 };
+pub const Block = struct { q: Ref, k: Ref, v: Ref, compress: Ref, out: Ref, fc1: Ref, fc2: Ref, norm1: Ref, norm2: Ref, norm_q: Ref, norm_k: Ref, tables: Ref };
 
-/// Shader overrides, optional per-block yielding to live speech, and a picture's pooled far-field key tiles.
-pub const Options = struct { defines: []const u8 = "", give_way: ?gpu_turn.Turn = null, far: ?picture.Far = null };
+/// Shader overrides and optional per-block yielding to live speech.
+pub const Options = struct { defines: []const u8 = "", give_way: ?gpu_turn.Turn = null };
 
 /// A timing is valid only with a working speech signal and no speech or waiting anywhere in the forward.
 pub const Timing = struct { wall: f64, gpu: f64, paused: f64, timing_valid: bool };
 
-/// Where a profiled forward's GPU time went: one stage a kernel launch (a clip's routing kernels share one).
-pub const stages = [_][]const u8{ "rows in", "norm", "norm quant", "quantize", "q k v gate", "heads", "routing", "attention", "gate mix", "attention out", "mlp in", "swiglu", "mlp out", "gate add", "head", "euler" };
+/// Where a profiled forward's GPU time went.
+pub const stages = [_][]const u8{ "rows in", "norms", "q k v gate", "heads", "routing", "attention", "gate mix", "quantize", "attention out", "mlp in", "mlp out", "final" };
 
-/// A profiled encoder's GPU timestamp counters at its start and end, and the clocks that convert their ticks.
-const Stamps = struct { samples: mtl.counters.SampleBuffer, pass: mtl.counters.ComputePass, clock: mtl.counters.ClockSample };
-
-/// A forward's open command buffer and encoder, and the GPU seconds of the buffers it has finished.
-pub const Pass = struct { cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder, gpu: f64 = 0 };
+pub const Pass = struct { cb: mtl.CommandBuffer, enc: mtl.ComputeEncoder };
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -97,12 +90,6 @@ pub const Model = struct {
     sizes: Ref,
     row_of: mtl.Buffer,
     all_tiles: mtl.Buffer,
-    /// --far-pool: each target query tile's key tiles (picture.Far's list) and its pooled rows; 0 rows when off.
-    /// `far_on`: this step pools (from picture.far_from_step on).
-    far_list: mtl.Buffer,
-    far_per_query: usize,
-    far_pooled: usize,
-    far_on: bool,
     line: mtl.Buffer,
     time: mtl.Buffer,
     // the stream and a branch's rows, the normed rows, the projections at the attention width, the MLP's rows
@@ -113,14 +100,7 @@ pub const Model = struct {
     kr: mtl.Buffer,
     vr: mtl.Buffer,
     cr: mtl.Buffer,
-    wide: mtl.Buffer,
     act: mtl.Buffer,
-    // a picture's: every block's four projections in int8 with a scale per 256 values of K (private), and each
-    // product's input quantized into xq/xs under the same grouping
-    wq: mtl.Buffer,
-    ws: mtl.Buffer,
-    xq: mtl.Buffer,
-    xs: mtl.Buffer,
     // queries, keys and values in tile order, the tiles' means, scores, chosen tiles, pooled branch
     tq: mtl.Buffer,
     tk: mtl.Buffer,
@@ -134,19 +114,16 @@ pub const Model = struct {
     condition_latents: mtl.Buffer,
     video_latents: mtl.Buffer,
     audio_latents: mtl.Buffer,
+    normed: mtl.Buffer,
     video_velocity: mtl.Buffer,
     audio_velocity: mtl.Buffer,
     /// Every query tile attends to every tile and the pooled branch is left out (not how the checkpoint was trained).
     dense: bool = false,
-    /// With `dense`, the last `routed_steps` steps route each target query tile to its `keep` best-scoring target
-    /// tiles (FastH3's top-k) beside the whole prefix, with no pooled branch; 0 keeps every step dense.
-    routed_steps: usize = 0,
     /// The released MiniMax-H3 layout: dense attention without routing gates, the fused q/k/v rows in `qkv`.
     base: bool = false,
     qkv: mtl.Buffer,
     profile: bool = false,
     spent: [stages.len]f64 = @splat(0),
-    stamps: ?Stamps = null,
     give_way: ?gpu_turn.Turn,
     paused: f64,
 
@@ -155,9 +132,8 @@ pub const Model = struct {
         @compileError("no kernel " ++ name);
     }
 
-    /// Key and value slots: the case's tiles, then a far-field binding's pooled tiles.
     fn slots(self: *const Model) usize {
-        return (self.tiles + self.far_pooled) * slot_tile;
+        return self.tiles * slot_tile;
     }
 
     /// `checkpoint_dir`: the FastH3 transformer folder of `shards` files. `case`: tools/zig/h3_case.py's output.
@@ -165,7 +141,7 @@ pub const Model = struct {
         return bind(gpa, try open(gpa, io, checkpoint_dir, shards), case, options);
     }
 
-    /// The checkpoint's shards mapped and read into the page cache: the weights every `bind` reads in place.
+    /// The checkpoint's shards mapped and read ahead: the weights every `bind` reads in place.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, checkpoint_dir: []const u8, shards: usize) !Checkpoint {
         const device = try mtl.Device.init();
         if (!@import("source.zig").available(device)) return error.NeedsTensorUnits;
@@ -174,8 +150,7 @@ pub const Model = struct {
         return ck;
     }
 
-    /// A model over `checkpoint`'s weights for `case`'s rows: kernels built for its tiles, its buffers and tables.
-    /// Host copies come from `gpa`; `release` frees the Metal objects and leaves the checkpoint open.
+    /// A model over `checkpoint`'s weights for `case`'s rows: kernels, buffers and tables, host copies from `gpa`.
     pub fn bind(gpa: std.mem.Allocator, checkpoint: Checkpoint, case: *Tensors, options: Options) !*Model {
         const device = try mtl.Device.init();
         const self = try gpa.create(Model);
@@ -208,17 +183,15 @@ pub const Model = struct {
         const heads = self.heads;
         const times = admitted.times;
 
-        if (options.far) |f| {
-            self.far_per_query = f.per_query;
-            self.far_pooled = f.pooled;
-        }
-        const defines = try std.fmt.allocPrint(gpa, "#define H3_HIDDEN {d}\n{s}{s}", .{ hidden, if (options.far != null) "#define H3_FAR 1\n" else "", options.defines });
-        defer gpa.free(defines);
-        const all = try @import("source.zig").library(gpa, heads, self.slots(), self.tiles, defines);
+        const all = try @import("source.zig").library(gpa, heads, self.slots(), self.tiles, options.defines);
         defer gpa.free(all);
-        const lib = try mtl.Library.fromSource(device, all, mtl.CompileOptions.mlx());
-        defer lib.deinit();
-        for (kernels.names, 0..) |kernel, i| self.pipelines[i] = try mtl.Pipeline.init(device, lib, kernel, false);
+        {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const lib = try mtl.Library.fromSource(device, all, mtl.CompileOptions.mlx());
+            defer lib.deinit();
+            for (kernels.names, 0..) |kernel, i| self.pipelines[i] = try mtl.Pipeline.init(device, lib, kernel, false);
+        }
 
         self.prompt = try case.copy(u16, gpa, try case.at("text", .bf16, self.text * hidden), self.text * hidden);
         self.final_table = try self.held("final", .bf16, times * 2 * hidden);
@@ -251,14 +224,12 @@ pub const Model = struct {
         for (self.slot.buffer.slice(i32, rows), 0..) |at, row| self.row_of.slice(i32, total)[@intCast(at)] = @intCast(row);
         self.all_tiles = try device.buffer(self.tiles * 4, shared);
         for (self.all_tiles.slice(i32, self.tiles), 0..) |*t, i| t.* = @intCast(i);
-        self.far_list = try device.buffer(if (options.far) |f| f.list.len * 4 else 4, shared);
-        if (options.far) |f| @memcpy(self.far_list.slice(i32, f.list.len), f.list);
         self.line = try device.buffer(rows * 4, shared);
         self.time = try device.buffer(rows * 4, shared);
         inline for (.{ "x", "y", "xn" }) |f| @field(self, f) = try device.buffer(rows * hidden * 2, shared);
-        inline for (.{ "qr", "kr", "vr", "cr" }) |f| @field(self, f) = try device.buffer(rows * inner * 2, shared);
+        self.qr = try device.buffer(rows * inner * 2, shared);
+        inline for (.{ "kr", "vr", "cr" }) |f| @field(self, f) = try device.buffer(if (self.base) 16 else rows * inner * 2, shared);
         self.qkv = try device.buffer(if (self.base) rows * 3 * inner * 2 else 16, shared);
-        self.wide = try device.buffer(rows * 2 * self.mlp * 2, shared);
         self.act = try device.buffer(rows * self.mlp * 2, shared);
         // padding slots are never written and must read as zeros
         const slot_bytes = heads * total * head_dim * 2;
@@ -278,6 +249,7 @@ pub const Model = struct {
         }
         self.video_latents = try device.buffer(self.video * self.video_in * 4, shared);
         self.audio_latents = try device.buffer(@max(self.audio * self.audio_in, 1) * 4, shared);
+        self.normed = try device.buffer(rows * hidden * 2, shared);
         self.video_velocity = try device.buffer(self.video * self.video_in * 4, shared);
         self.audio_velocity = try device.buffer(@max(self.audio * self.audio_in, 1) * 4, shared);
 
@@ -296,7 +268,6 @@ pub const Model = struct {
             b.norm_k = try ck.ref(try std.fmt.bufPrint(&name, "transformer_blocks.{d}.attn.norm_k.weight", .{i}), head_dim);
             b.tables = try self.held(try std.fmt.bufPrint(&name, "tables.{d}", .{i}), .bf16, 6 * self.lines * hidden);
         }
-        if (self.base) try self.quantizeWeights();
         return self;
     }
 
@@ -306,66 +277,19 @@ pub const Model = struct {
         @memcpy(std.mem.sliceAsBytes(self.prompt), case.map.bytes[from.offset..][0 .. self.prompt.len * 2]);
     }
 
-    /// The binding's kernels, queue and buffers, its host copies and the model itself; the checkpoint's shards stay
-    /// mapped for the next `bind`.
+    /// The binding's Metal objects and host copies; the checkpoint's shards stay mapped for the next `bind`.
     pub fn release(self: *Model) void {
         for (self.pipelines) |p| p.deinit();
         for (self.blocks) |b| b.tables.buffer.deinit();
         inline for (.{ "final_table", "final_norm", "w_video_in", "b_video_in", "w_video_out", "b_video_out", "cos", "sin", "slot", "sizes" }) |f| @field(self, f).buffer.deinit();
         if (self.audio > 0) inline for (.{ "w_audio_in", "b_audio_in", "w_audio_out", "b_audio_out" }) |f| @field(self, f).buffer.deinit();
-        inline for (.{ "row_of", "all_tiles", "far_list", "line", "time", "x", "y", "xn", "qr", "kr", "vr", "cr", "qkv", "wide", "act", "tq", "tk", "tv", "qp", "kp", "vp", "coarse", "tile_scores", "chosen", "condition_latents", "video_latents", "audio_latents", "video_velocity", "audio_velocity" }) |f| @field(self, f).deinit();
-        if (self.base) inline for (.{ "wq", "ws", "xq", "xs" }) |f| @field(self, f).deinit();
-        if (self.stamps) |s| {
-            s.pass.deinit();
-            s.samples.deinit();
-        }
+        inline for (.{ "row_of", "all_tiles", "line", "time", "x", "y", "xn", "qr", "kr", "vr", "cr", "qkv", "act", "tq", "tk", "tv", "qp", "kp", "vp", "coarse", "tile_scores", "chosen", "condition_latents", "video_latents", "audio_latents", "normed", "video_velocity", "audio_velocity" }) |f| @field(self, f).deinit();
         self.queue.deinit();
         self.gpa.free(self.blocks);
         self.gpa.free(self.prompt);
         self.gpa.free(self.adaln);
         self.gpa.free(self.times);
         self.gpa.destroy(self);
-    }
-
-    /// A picture's linears: every block's four projections to int8 in `wq`, packed in the order the int8 product reads
-    /// them, a scale per 256 values of K in `ws`, one pass at bind, and room for a product's input in int8 and its
-    /// scales. Private storage: only the GPU reads them, and a step's encode no longer pays for 20 GiB of shared pages.
-    fn quantizeWeights(self: *Model) !void {
-        const hidden = self.hidden;
-        const inner = self.inner;
-        const mlp = self.mlp;
-        // q (qkv fused), attention out, fc1 and fc2: name, its bf16 rows, n and k
-        const parts = .{ .{ "q", 3 * inner, hidden }, .{ "out", hidden, inner }, .{ "fc1", 2 * mlp, hidden }, .{ "fc2", hidden, mlp } };
-        var qw: usize = 0;
-        var sw: usize = 0;
-        inline for (parts) |p| {
-            qw += p[1] * p[2];
-            sw += p[1] * (p[2] / block.group);
-        }
-        const private = mtl.ResourceOptions.private;
-        self.wq = try self.device.buffer(self.blocks.len * qw, private);
-        self.ws = try self.device.buffer(self.blocks.len * sw * 4, private);
-        self.xq = try self.device.buffer(self.rows * mlp, mtl.ResourceOptions.shared);
-        self.xs = try self.device.buffer(self.rows * (mlp / block.group) * 4, mtl.ResourceOptions.shared);
-        // the command buffer is autoreleased: its own pool frees it, and what it held, before the model's release
-        const pool = mtl.objc.Pool.push();
-        defer pool.pop();
-        const cb = self.queue.commandBuffer();
-        const enc = cb.compute(.concurrent);
-        for (self.blocks, 0..) |*b, i| {
-            var w_at = i * qw;
-            var s_at = i * sw * 4;
-            inline for (parts) |p| {
-                const q = &@field(b.int8, p[0]);
-                q.* = .{ .w = .{ .buffer = self.wq, .offset = w_at }, .s = .{ .buffer = self.ws, .offset = s_at } };
-                block.quantize(self, enc, @field(b.*, p[0]), p[1], p[2], block.group, q.w, q.s, true);
-                w_at += p[1] * p[2];
-                s_at += p[1] * (p[2] / block.group) * 4;
-            }
-        }
-        enc.end();
-        cb.commit();
-        _ = try finish(cb);
     }
 
     /// Block `i` of the released MiniMax-H3 layout.
@@ -391,37 +315,22 @@ pub const Model = struct {
         return .{ .buffer = buffer };
     }
 
-    /// A pass's next encoder; a profiled one samples the GPU's timestamp counters at its start and end.
-    fn next(self: *Model, pass: *Pass) !void {
-        pass.cb = self.queue.commandBuffer();
-        pass.enc = if (self.profile) try self.stamps.?.pass.compute(pass.cb, self.stamps.?.samples, 0, 1) else pass.cb.compute(.concurrent);
-    }
-
-    /// Ends `stage`'s kernel: a barrier, or when profiling its own encoder, its counter-timed seconds added to it.
-    pub fn lap(self: *Model, pass: *Pass, comptime stage: []const u8) !void {
+    pub fn lap(self: *Model, pass: *Pass, comptime stage: []const u8) void {
         pass.enc.barrier();
         if (!self.profile) return;
         pass.enc.end();
         pass.cb.commit();
-        pass.gpu += try finish(pass.cb);
-        const s = &self.stamps.?;
-        const ticks = try s.samples.resolveCompleted(2);
-        defer ticks.deinit();
-        const t = ticks.values();
-        if (t[0].timestamp == 0 or t[1].timestamp < t[0].timestamp or t[1].timestamp == mtl.counters.error_value) return error.InvalidCounterSample;
-        // ticks to seconds by the CPU's nanoseconds against the GPU's ticks since the forward began
-        const now = mtl.counters.sampleClocks(self.device);
-        const per_tick = @as(f64, @floatFromInt(now.cpu - s.clock.cpu)) / @as(f64, @floatFromInt(now.gpu - s.clock.gpu)) * 1e-9;
-        const i = comptime for (stages, 0..) |n, i| {
-            if (std.mem.eql(u8, n, stage)) break i;
-        } else @compileError("no stage " ++ stage);
-        self.spent[i] += @as(f64, @floatFromInt(t[1].timestamp - t[0].timestamp)) * per_tick;
-        if (self.give_way) |g| self.paused += gpu_turn.yield(g.io, g.at);
-        try self.next(pass);
+        pass.cb.wait();
+        inline for (stages, 0..) |s, i| if (comptime std.mem.eql(u8, s, stage)) {
+            self.spent[i] += pass.cb.gpuSeconds();
+        };
+        if (self.give_way) |t| self.paused += gpu_turn.yield(t.io, t.at);
+        pass.cb = self.queue.commandBuffer();
+        pass.enc = pass.cb.compute(.concurrent);
     }
 
-    /// After the tiles' means: tile scores and each video tile's chosen key tiles.
-    pub fn choose(self: *const Model, enc: mtl.ComputeEncoder) void {
+    /// After the tiles' means: tile scores, each video tile's chosen key tiles and the pooled branch.
+    pub fn route(self: *const Model, enc: mtl.ComputeEncoder) void {
         const heads = self.heads;
         enc.barrier();
         enc.setPipeline(self.pipeline("h3_tile_scores"));
@@ -436,17 +345,12 @@ pub const Model = struct {
         enc.setValue([3]i32{ @intCast(self.tiles), @intCast(self.prefix_tiles), @intCast(self.keep) }, 1);
         enc.setBuffer(self.chosen, 0, 2);
         enc.dispatchGroups(mtl.Size.of(self.tiles - self.prefix_tiles, heads, 1), mtl.Size.of(32, 1, 1));
-    }
-
-    /// `choose`, then the pooled branch.
-    pub fn route(self: *const Model, enc: mtl.ComputeEncoder) void {
-        self.choose(enc);
         enc.setPipeline(self.pipeline("h3_coarse"));
         enc.setBuffer(self.tile_scores, 0, 0);
         enc.setBuffer(self.vp, 0, 1);
         enc.setValue([1]i32{@intCast(self.tiles)}, 2);
         enc.setBuffer(self.coarse, 0, 3);
-        enc.dispatchGroups(mtl.Size.of(self.tiles, self.heads, 1), mtl.Size.of(32, 1, 1));
+        enc.dispatchGroups(mtl.Size.of(self.tiles, heads, 1), mtl.Size.of(32, 1, 1));
     }
 
     fn rowsIn(self: *const Model, enc: mtl.ComputeEncoder, from: mtl.Buffer, w: Ref, b: Ref, count: usize, width: usize, first: usize) void {
@@ -459,41 +363,19 @@ pub const Model = struct {
         enc.dispatchThreads(mtl.Size.of(self.hidden, count, 1), mtl.Size.of(64, 16, 1));
     }
 
-    /// The final norm and the head `w`/`b` in one dispatch over the `count` stepped rows at `first`:
-    /// h3_head_norm re-does each row's norm in threadgroup memory instead of writing a normed row,
-    /// so a `head_norm` launch still beats final_norm + a normed buffer + rows_out.
-    fn headOut(self: *const Model, enc: mtl.ComputeEncoder, w: Ref, b: Ref, to: mtl.Buffer, count: usize, width: usize, first: usize) void {
-        const skip = first * self.hidden * 2;
-        enc.setPipeline(self.pipeline("h3_head_norm"));
-        enc.setBuffer(self.x, skip, 0);
-        enc.setBuffer(self.final_norm.buffer, self.final_norm.offset, 1);
-        enc.setBuffer(self.final_table.buffer, self.final_table.offset, 2);
-        enc.setBuffer(self.time, first * 4, 3);
-        enc.setBuffer(w.buffer, w.offset, 4);
-        enc.setBuffer(b.buffer, b.offset, 5);
-        enc.setValue([3]i32{ @intCast(count), @intCast(self.hidden), @intCast(width) }, 6);
-        enc.setValue([1]f32{eps}, 7);
-        enc.setBuffer(to, 0, 8);
-        enc.dispatchGroups(mtl.Size.of(count, 1, 1), mtl.Size.of(256, 1, 1));
+    fn rowsOut(self: *const Model, enc: mtl.ComputeEncoder, w: Ref, b: Ref, to: mtl.Buffer, count: usize, width: usize, first: usize) void {
+        enc.setPipeline(self.pipeline("h3_rows_out"));
+        enc.setBuffer(self.normed, 0, 0);
+        enc.setBuffer(w.buffer, w.offset, 1);
+        enc.setBuffer(b.buffer, b.offset, 2);
+        enc.setValue([4]i32{ @intCast(count), @intCast(self.hidden), @intCast(width), @intCast(first) }, 3);
+        enc.setBuffer(to, 0, 4);
+        enc.dispatchGroups(mtl.Size.of(width, count, 1), mtl.Size.of(32, 1, 1));
     }
 
-    /// The Euler step on the resident video rows: x += delta * v, picture.euler's two roundings.
-    fn euler(self: *const Model, enc: mtl.ComputeEncoder, delta: f32) void {
-        enc.setPipeline(self.pipeline("h3_euler"));
-        enc.setBuffer(self.video_latents, 0, 0);
-        enc.setBuffer(self.video_velocity, 0, 1);
-        enc.setValue([1]i32{@intCast(self.video * self.video_in)}, 2);
-        enc.setValue([1]f32{delta}, 3);
-        enc.dispatchThreads(mtl.Size.of(self.video * self.video_in, 1, 1), mtl.Size.of(256, 1, 1));
-    }
-
-    /// Denoising step `step` of the case's schedule. `video`/`audio` carry the rows' latents from the
-    /// host; an empty `video` steps the rows already in `video_latents` (an upload, a `step`'s Euler,
-    /// or `latent` left them there). `delta` (pdd's `deltas[step]`) steps the video rows on the GPU
-    /// after their head, leaving them stepped for the next call or `latent`; null leaves them for a
-    /// host-side step. `video_velocity`/`audio_velocity` empty skip their readback.
-    pub fn forward(self: *Model, video: []const f32, audio: []const f32, step: usize, delta: ?f32, video_velocity: []f32, audio_velocity: []f32) !Timing {
-        try geometry.forward(self.rows, self.video * self.video_in, self.audio * self.audio_in, self.adaln.len, self.times.len, step, if (video.len == 0) self.video * self.video_in else video.len, audio.len, if (video_velocity.len == 0) self.video * self.video_in else video_velocity.len, audio_velocity.len);
+    /// The video and audio velocities for the latent rows at denoising step `step` of the case's schedule.
+    pub fn forward(self: *Model, video: []const f32, audio: []const f32, step: usize, video_velocity: []f32, audio_velocity: []f32) !Timing {
+        try geometry.forward(self.rows, self.video * self.video_in, self.audio * self.audio_in, self.adaln.len, self.times.len, step, video.len, audio.len, video_velocity.len, audio_velocity.len);
         // this step's output head (its byte offsets), before anything is encoded
         const at = try geometry.headOffsets(self.step_heads, step, self.adaln.len / self.rows, self.video_in, self.hidden);
         const mark = if (self.give_way) |t| gpu_turn.mark(t.io, t.at) else null;
@@ -504,23 +386,15 @@ pub const Model = struct {
         const hidden = self.hidden;
         // each row's line in the blocks' tables and in the final layer's, for this step
         @memcpy(self.line.slice(i32, rows), self.adaln[step * rows ..][0..rows]);
-        self.far_on = self.far_pooled > 0 and step >= picture.far_from_step;
         @memcpy(self.time.slice(i32, rows), self.times[step * rows ..][0..rows]);
         @memcpy(self.x.slice(u16, self.prompt.len), self.prompt);
-        if (video.len > 0) @memcpy(self.video_latents.slice(f32, video.len), video);
+        @memcpy(self.video_latents.slice(f32, video.len), video);
         @memcpy(self.audio_latents.slice(f32, audio.len), audio);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        var pass: Pass = .{ .cb = undefined, .enc = undefined };
-        if (self.profile) {
-            if (self.stamps == null) {
-                const samples = try mtl.counters.SampleBuffer.init(self.device, 2);
-                errdefer samples.deinit();
-                self.stamps = .{ .samples = samples, .pass = try mtl.counters.ComputePass.init(), .clock = undefined };
-            }
-            self.stamps.?.clock = mtl.counters.sampleClocks(self.device);
-        }
-        try self.next(&pass);
+        var pass: Pass = undefined;
+        pass.cb = self.queue.commandBuffer();
+        pass.enc = pass.cb.compute(.concurrent);
         var queued: gpu_turn.Queue(mtl.CommandBuffer, 4) = .{};
         errdefer queued.drain() catch {};
         const enc = &pass.enc;
@@ -529,64 +403,53 @@ pub const Model = struct {
         if (self.condition > 0) self.rowsIn(enc.*, self.condition_latents, self.w_video_in, self.b_video_in, self.condition, self.video_in, self.text);
         if (self.audio > 0) self.rowsIn(enc.*, self.audio_latents, self.w_audio_in, self.b_audio_in, self.audio, self.audio_in, media);
         self.rowsIn(enc.*, self.video_latents, self.w_video_in, self.b_video_in, self.video, self.video_in, media + self.audio);
-        try self.lap(&pass, "rows in");
+        self.lap(&pass, "rows in");
         // Keep blocks queued to hide host wake-up latency without submitting the entire forward ahead of speech.
-        const routed = step + self.routed_steps >= self.adaln.len / self.rows;
         for (0..self.blocks.len) |index| {
-            try block.run(self, &pass, index, routed);
+            block.run(self, &pass, index);
             const t = self.give_way orelse continue;
             pass.enc.end();
             pass.cb.commit();
             try queued.add(pass.cb, 3);
             self.paused += gpu_turn.yield(t.io, t.at);
-            try self.next(&pass);
+            pass.cb = self.queue.commandBuffer();
+            pass.enc = pass.cb.compute(.concurrent);
         }
         try queued.drain();
-        pass.gpu += queued.gpu;
         // speech that began while the last blocks drained goes before the final norm and output heads are committed
         if (self.give_way) |t| self.paused += gpu_turn.yield(t.io, t.at);
         const last = self.blocks[self.blocks.len - 1].tables;
-        // Only the stepped rows are ever read: prompt rows are re-copied into x each step and head_norm skips them.
-        const skip = media * hidden * 2;
         enc.setPipeline(self.pipeline("h3_gate_add"));
-        enc.setBuffer(self.x, skip, 0);
-        enc.setBuffer(self.y, skip, 1);
+        enc.setBuffer(self.x, 0, 0);
+        enc.setBuffer(self.y, 0, 1);
         enc.setBuffer(last.buffer, last.offset, 2);
-        enc.setBuffer(self.line, media * 4, 3);
-        enc.setValue([4]i32{ @intCast(rows - media), @intCast(hidden), @intCast(self.lines), gate_m }, 4);
-        enc.dispatchGroups(mtl.Size.of(rows - media, 1, 1), mtl.Size.of(32, 1, 1));
-        try self.lap(&pass, "gate add");
-        if (self.audio > 0) self.headOut(enc.*, self.w_audio_out, self.b_audio_out, self.audio_velocity, self.audio, self.audio_in, media);
+        enc.setBuffer(self.line, 0, 3);
+        enc.setValue([4]i32{ @intCast(rows), @intCast(hidden), @intCast(self.lines), gate_m }, 4);
+        enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(32, 1, 1));
+        enc.barrier();
+        enc.setPipeline(self.pipeline("h3_final_norm"));
+        enc.setBuffer(self.x, 0, 0);
+        enc.setBuffer(self.final_norm.buffer, self.final_norm.offset, 1);
+        enc.setBuffer(self.final_table.buffer, self.final_table.offset, 2);
+        enc.setBuffer(self.time, 0, 3);
+        enc.setValue([2]i32{ @intCast(rows), @intCast(hidden) }, 4);
+        enc.setValue([1]f32{eps}, 5);
+        enc.setBuffer(self.normed, 0, 6);
+        enc.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(32, 1, 1));
+        enc.barrier();
+        if (self.audio > 0) self.rowsOut(enc.*, self.w_audio_out, self.b_audio_out, self.audio_velocity, self.audio, self.audio_in, media);
         const w_out: Ref = .{ .buffer = self.w_video_out.buffer, .offset = self.w_video_out.offset + at[0] };
         const b_out: Ref = .{ .buffer = self.b_video_out.buffer, .offset = self.b_video_out.offset + at[1] };
-        self.headOut(enc.*, w_out, b_out, self.video_velocity, self.video, self.video_in, media + self.audio);
-        try self.lap(&pass, "head");
-        if (delta) |d| {
-            self.euler(enc.*, d);
-            try self.lap(&pass, "euler");
-        }
+        self.rowsOut(enc.*, w_out, b_out, self.video_velocity, self.video, self.video_in, media + self.audio);
         pass.enc.end();
         pass.cb.commit();
-        pass.gpu += try finish(pass.cb);
-        if (video_velocity.len > 0) @memcpy(video_velocity, self.video_velocity.slice(f32, video_velocity.len));
-        if (audio_velocity.len > 0) @memcpy(audio_velocity, self.audio_velocity.slice(f32, audio_velocity.len));
+        const before = queued.gpu;
+        try queued.add(pass.cb, 0);
+        if (self.profile) self.spent[stages.len - 1] += queued.gpu - before;
+        @memcpy(video_velocity, self.video_velocity.slice(f32, video_velocity.len));
+        @memcpy(audio_velocity, self.audio_velocity.slice(f32, audio_velocity.len));
         const wall = mtl.clock.seconds() - started;
         const timing_valid = if (self.give_way) |t| self.paused == 0 and gpu_turn.clean(t.io, t.at, mark) else false;
-        return .{ .wall = wall, .gpu = pass.gpu, .paused = self.paused, .timing_valid = timing_valid };
-    }
-
-    /// The resident video rows after `forward`'s uploads and Euler steps, (video, video_in) f32.
-    pub fn latent(self: *const Model, into: []f32) void {
-        @memcpy(into, self.video_latents.slice(f32, into.len));
-    }
-
-    /// Waits for a committed command buffer; its GPU seconds.
-    fn finish(cb: mtl.CommandBuffer) !f64 {
-        cb.wait();
-        if (cb.failure()) |text| {
-            std.debug.print("command buffer failed: {s}\n", .{text});
-            return error.GpuFailed;
-        }
-        return cb.gpuSeconds();
+        return .{ .wall = wall, .gpu = queued.gpu, .paused = self.paused, .timing_valid = timing_valid };
     }
 };

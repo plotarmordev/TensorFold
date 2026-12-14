@@ -98,6 +98,10 @@ arrivals it records. Every time is the client's clock, so each includes HTTP and
   token timing (`streams_token_timed`).
 - Aggregate prompt/TTFT tok/s: the cold requests' prompt tokens over the time from the first send to the last
   first chunk, for requests sent together; null unless every request in the group is cold.
+- Concurrent steady rate (`steady_tps`): an estimate over a positive client output interval shared by every
+  requested stream. The estimate apportions tokens by delivered characters. A repeat reports
+  `measured_decode_requests` and its common interval as `steady_overlap_s`. The cell has a steady rate only when
+  every repeat has a common interval. Use the engine's round trace to prove simultaneous device work.
 - `collector_us_per_chunk` (`bench_concurrent` receipts): the client's own parsing and clock cost a chunk, measured on
   an in-memory stream at start.
 
@@ -133,11 +137,26 @@ python3 tools/bench_fill.py http://127.0.0.1:8080 MODEL --corpus FILE --long 655
 `FILE` is any text long enough for `--long` tokens. The report gives `reply_s` (sent to last token), `long_ttft_s`,
 `both_done_s` and the reply's largest gaps for each order, plus `alone` for the sum to compare `both_done_s` with. `exact`
 is true only when every reply's `token_sha256` equals its run alone; the tool exits 1 when it isn't, or when `cold` isn't.
+Each order also keeps `long_native_prefill_wall_s`, `long_server_ttft_s`, `long_wall_s` and the actual
+`long_prefill_widths`. Native prefill wall covers the host's whole prompt pass, including time between its chunks; it is
+not device-kernel time, server TTFT or first visible client TTFT. `--lead` and overlapping HTTP requests are offered-load
+cues, not proof that prefill and decode mixed.
+
+For a native mixed-load verdict, start the server with `TF_LANE_TRACE=fill-trace.jsonl` and pass `--trace
+fill-trace.jsonl`. The opt-in trace's `decode` lines name the request and its committed output rows. `mixed_load` is
+`verified_mixed` only when owned reply commits fall between the long request's contiguous cold fills in both arrival
+orders. It is `verified_serialized` when complete evidence has commits but none between fills, `not_long` at 512 rows or
+fewer, `invalid` for malformed evidence, and `unknown` when fills or owned decode events are absent. Legacy `round`
+lines and client timings cannot qualify it. With `--trace`, any verdict other than `verified_mixed` exits 1.
 
 ## Sequential agent eviction traces
 
 `tools/bench_cache_agents.py` measures one trace with one request in flight at a time.
 Use `agent_loops` for stable conversations or `agent_cohorts` to replace every conversation halfway through.
+Use `agent_edits` to replay the `agent_loops` workload with a history edit at round `rounds // 2`, counting from zero.
+The system message and conversation ID stay the same. The trace rewrites the first user message, drops all later
+messages, and starts growing the conversation again from the regenerated reply. Turn numbering restarts at zero.
+Use at least two rounds for either midpoint trace. Compare the same trace across runs to check token equality.
 Each agent turn is followed by two unique one-off prompts. Histories grow through public user messages and
 the measured assistant replies, including reasoning when present. One-off replies are discarded.
 Matching token replies preserve identical A/B histories; request fingerprints detect later divergence if replies differ.
@@ -155,6 +174,7 @@ context, generation settings and idle-machine conditions. Run A with `TF_CACHE_E
 `TF_CACHE_EVICT=decayed_resume`. Repeat separately for `agent_cohorts`. The client does not restart the server,
 clear caches, warm up, retry, or change any policy. Persistent state must not make the two starting caches differ.
 As with the other clients, a first request's observed reuse is recorded rather than presumed cold.
+For an edited-history run, replace `--trace agent_loops` with `--trace agent_edits` in both arms.
 
 `--prefix-tokens` sizes the standalone system text through authenticated `/tokenize` and `/detokenize` calls,
 including a token-ID roundtrip check. It is not a claim about the rendered chat prompt length. Initial user

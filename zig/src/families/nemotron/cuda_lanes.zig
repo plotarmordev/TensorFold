@@ -58,6 +58,9 @@ pub const Cuda = struct {
     bits: ?cuda.HostBuffer = null, // structured output's row bits, device-mapped (rowSlots rows), made at first use
     bits_dev: u64 = 0,
     tapped: ?cuda.HostBuffer = null, // a recorder's rows on their way to the host (state.pass_rows of them)
+    usage_enabled: bool = false,
+    usage_reads: std.AutoHashMapUnmanaged(*const lanes.Stream, @import("cuda_usage.zig").Read) = .empty,
+    test_step: if (@import("builtin").is_test) ?@import("cuda_usage.zig").StepHook else void = if (@import("builtin").is_test) null else {},
     copy_drafts: bool = false, // the global draft switch also controls lane-core copy proposals
     pub fn init(gpa: std.mem.Allocator, e: *Engine, head: ?*Head) !Cuda {
         const slots = rowSlots(e.c);
@@ -76,6 +79,7 @@ pub const Cuda = struct {
         } else if (!l.own) self.e.freeSeq(l.seq);
         self.lanes.deinit(self.gpa);
         self.fills.deinit(self.gpa); // passes left between their chunks
+        @import("cuda_usage.zig").deinit(self);
         self.pinned.free();
         self.rows_out.free();
         if (self.bits) |*b| b.free();
@@ -87,8 +91,8 @@ pub const Cuda = struct {
         return .{
             .ptr = self,
             .vtable = &.{
-                .prefill = prefillFn,
-                .prefill_step = fill.step,
+                .prefill = @import("cuda_usage.zig").prefill,
+                .prefill_step = @import("cuda_usage.zig").prefillStep,
                 .cancel_prefill = fill.keepCancelled,
                 .first = firstFn,
                 .queue = queueFn,
@@ -120,7 +124,6 @@ pub const Cuda = struct {
         @memcpy(self.bits.?.slice(u32)[slot * words ..][0..masks.len], masks);
         return .{ .bits = self.bits_dev + slot * words * 4, .words = words };
     }
-
     /// The first token drawn again among `mask`'s allowed tokens (prefill drew it unmasked); a fresh handle to it.
     fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
         const self = of(ptr);
@@ -317,16 +320,31 @@ pub const Cuda = struct {
         }
     };
 
-    /// Recording asks for the final norm's rows alone; their staging buffer is made here.
+    /// Recording asks the final norm's rows here; the drafter's taps, ring already armed, verify and return.
     fn prepareFeaturesFn(ptr: *anyopaque, taps: []const u32) anyerror!void {
         const self = of(ptr);
+        if (self.e.n_draft_taps > 0) {
+            // a count set without its ring is a partial open: serving it hands out a stale or null ring
+            if (self.e.tap_ring == 0) return error.TapsNotArmed;
+            if (taps.len != self.e.n_draft_taps) return error.UnsupportedTaps;
+            for (taps, self.e.draft_taps[0..taps.len]) |t, armed| if (t != armed) return error.UnsupportedTaps;
+            return;
+        }
         if (taps.len != 1 or taps[0] != engine.finalTap(self.e.c)) return error.UnsupportedTaps;
         if (self.tapped == null) self.tapped = try cuda.HostBuffer.alloc(self.e.ctx.d, state.pass_rows * self.e.c.hidden * 2);
     }
 
-    /// The prompt's rows from the host until the first verify; then the last verify's, read from its sequence.
+    /// The prompt's rows until the first verify, then the last verify's; the drafter's taps read the engine's ring.
     fn featuresFn(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
         const self = of(ptr);
+        if (self.e.n_draft_taps > 0) {
+            if (self.e.tap_ring == 0) return error.TapsNotArmed;
+            if (taps.len != self.e.n_draft_taps) return error.TapsMismatch;
+            for (taps, self.e.draft_taps[0..taps.len]) |t, armed| if (t != armed) return error.TapsMismatch;
+            // Ring view wraps at (start + i) % tap_rows, so a span wider than tap_rows aliases slots; refuse it.
+            if (count > self.e.tap_rows) return error.RowsNotHeld;
+            return .{ .buffer = self.e.tap_ring, .offset = start, .rows = count, .row_bytes = @intCast(self.e.n_draft_taps * self.e.c.hidden * 2), .space = .device, .dtype = .bf16 };
+        }
         if (self.tapped == null or taps.len != 1 or taps[0] != engine.finalTap(self.e.c)) return error.UnsupportedTaps;
         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
         const d = self.e.c.hidden * 2;
@@ -481,7 +499,7 @@ pub const Cuda = struct {
                 continue;
             }
             if (r.depth >= state.windowRows(self.e.c)) return error.BadDraftRequest;
-            try self.e.ops().upload(self.e.b.sampled, std.mem.sliceAsBytes(follow));
+            try h.stage(follow);
             parts[batched] = .{ .k_cache = h.k_cache, .v_cache = h.v_cache, .table = self.e.b.table, .probs = h.probs, .ids = self.e.b.ids, .hidden = self.e.b.hidden, .sampled = self.e.b.sampled, .rule = if (self.e.sampling != null) self.e.b.rule else null, .rule_host = if (self.e.sampling) |x| sampler.rule(x) else null, .pos = h.pos, .keep = follow.len, .depth = r.depth, .vocab = v };
             l.keep = follow.len; // as h.chain records h.keep: a reclaim begins this head again at these rows
             h.pos += follow.len;
@@ -498,6 +516,7 @@ pub const Cuda = struct {
     /// The stream's pass and lane gone once its GPU work has landed; again, nothing.
     pub fn release(self: *Cuda, s: *const lanes.Stream) void {
         fill.forget(self, s); // a pass released between its chunks
+        @import("cuda_usage.zig").release(self, s);
         const kv = self.lanes.fetchRemove(s) orelse return;
         self.e.stream.synchronize() catch {};
         self.drop(kv.value);
@@ -554,4 +573,22 @@ test "zero grant: Nemotron CUDA preserves later drafts through a long shared ski
     b.mtp_drafts = null;
     b.mtp_confidence = null;
     try lanes.shared_draft_check.check(b.facts(), false);
+}
+
+test "the drafter's ring view: bounded by the ring's rows, refused without its ring (BLOCKER 1, WARNING 3)" {
+    var e: Engine = undefined;
+    e.c.hidden = 128;
+    e.n_draft_taps = 2;
+    e.draft_taps = .{ 5, 7, 0, 0, 0, 0, 0, 0 };
+    e.tap_rows = 64;
+    e.tap_ring = 0x9A0000;
+    var c: Cuda = undefined;
+    c.e = &e;
+    const taps = [_]u32{ 5, 7 };
+    const f = try Cuda.featuresFn(@ptrCast(&c), undefined, &taps, 40, 64);
+    try std.testing.expectEqual(@as(u64, 0x9A0000), f.buffer);
+    try std.testing.expectError(error.RowsNotHeld, Cuda.featuresFn(@ptrCast(&c), undefined, &taps, 40, 65));
+    e.tap_ring = 0; // a partial open: the count armed, the ring never did
+    try std.testing.expectError(error.TapsNotArmed, Cuda.prepareFeaturesFn(@ptrCast(&c), &taps));
+    try std.testing.expectError(error.TapsNotArmed, Cuda.featuresFn(@ptrCast(&c), undefined, &taps, 0, 4));
 }

@@ -28,6 +28,9 @@ const usage =
     \\two-chunk prompt, greedy steps, a second stream beside it, drafted windows kept short or rolled back.
     \\       tf-qwen35-cuda <model dir> pipe <out> [fp8]: greedy streams in TF_PIPE_K groups in flight, tokens to <out>
     \\pipe: TF_PIPE_STREAMS, _K (0: no pipelining), _PROMPT, _TOKENS, _DRAFT (prompt-lookup drafts); TF_STAGE_* as stage.
+    \\       tf-qwen35-cuda <model dir> export <ids.json> <at> <out>: #1594 2b, a kept state in hybrid_state's order
+    \\       tf-qwen35-cuda <model dir> tail <seq.json> <k> <out>: bf16 logits after each of seq's last k tokens
+    \\       tf-qwen35-cuda <model dir> export-many <prompts.json> <tail> <dir>: each prompt's state to dir/s<k>.tfhs
     \\       tf-qwen35-cuda <model dir> kl <ids file> <out.json> <skip> <rows> [control|int8]
     \\kl: bf16 caches against fp8 ones, teacher-forced: the first <skip> ids as prompt chunks, then <rows> ids in
     \\windows, each row's KL(bf16 || fp8) of the next-token distributions, top-1 agreement and both losses on the next
@@ -48,6 +51,11 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const bound: ?[2]f64 = if (bounded) .{ try std.fmt.parseFloat(f64, args[6]), try std.fmt.parseFloat(f64, args[7]) } else null;
         return vision(init, a, args[1], args[3], try std.fmt.parseInt(u32, args[4], 10), bound, args[first..]);
+    }
+    if (args.len >= 3 and std.mem.eql(u8, args[2], "looped")) {
+        const code = try @import("qwen35_looped_check.zig").run(init, a, args);
+        if (code == 2) std.debug.print("{s}", .{usage});
+        return code;
     }
     if (args.len >= 4 and std.mem.eql(u8, args[2], "readout")) {
         const code = try @import("qwen35_cuda_readout.zig").run(init, a, args);
@@ -77,6 +85,11 @@ pub fn main(init: std.process.Init) !u8 {
         }
         return @import("qwen35_pipe.zig").run(init, a, args[1], args[3], fp8);
     }
+    if (args.len >= 3 and (std.mem.eql(u8, args[2], "export") or std.mem.eql(u8, args[2], "tail") or std.mem.eql(u8, args[2], "export-many"))) {
+        const code = try @import("qwen35_cuda_export.zig").run(init, a, args);
+        if (code == 2) std.debug.print("{s}", .{usage});
+        return code;
+    }
     if (args.len >= 3 and std.mem.eql(u8, args[2], "kl")) {
         if (args.len != 7 and args.len != 8) {
             std.debug.print("{s}", .{usage});
@@ -98,7 +111,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer driver.close();
     var ctx = try cuda.Context.init(&driver, 0);
     defer ctx.deinit();
-    const e = try E.Engine.init(init.gpa, init.io, &ctx, args[1], args.len == 6, null, E.max_rows);
+    const e = try E.Engine.init(init.gpa, init.io, &ctx, args[1], args.len == 6, null, E.max_rows, null);
     defer e.deinit();
     if (std.mem.eql(u8, args[2], "mtp")) return @import("qwen35_mtp_cuda.zig").run(init.gpa, init.io, e, args[1], ids.items);
     // TF_Q35_PREFILL=N starts the stream after N cycled ids; TF_Q35_BESIDE=N steps an N-token stream beside it
@@ -421,10 +434,10 @@ fn kl(init: std.process.Init, a: std.mem.Allocator, model: []const u8, ids_path:
     defer driver.close();
     var ctx = try cuda.Context.init(&driver, 0);
     defer ctx.deinit();
-    const eb = try E.Engine.init(init.gpa, io, &ctx, model, int8, null, E.max_rows);
+    const eb = try E.Engine.init(init.gpa, io, &ctx, model, int8, null, E.max_rows, null);
     defer eb.deinit();
     // int8: one engine (two would not fit), fp8 caches, the second cache's prompt chunks through int8 activations
-    const e8 = if (int8) eb else try E.Engine.init(init.gpa, io, &ctx, model, !control, null, E.max_rows);
+    const e8 = if (int8) eb else try E.Engine.init(init.gpa, io, &ctx, model, !control, null, E.max_rows, null);
     defer if (!int8) e8.deinit();
     var cb = try E.Cache.init(init.gpa, eb, skip + rows + 64);
     defer cb.deinit(init.gpa);

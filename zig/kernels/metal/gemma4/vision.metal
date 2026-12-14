@@ -91,9 +91,7 @@ struct G4vRows { uint width; uint weighted; float eps; };
 // O [16, rows, 72] fp32 to rows r0.. of out [P, 1152] bf16.
 [[kernel]] void g4v_heads(const device float* O [[buffer(0)]], device bfloat* out [[buffer(1)]],
                           constant uint2& p [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
-  const uint rows = p.x, r0 = p.y, h = at.x / G4V_DH, d = at.x % G4V_DH, r = at.y;
-  if (at.x >= G4V_W || r >= rows) return;
-  out[ulong(r0 + r) * G4V_W + at.x] = bfloat(O[(ulong(h) * rows + r) * G4V_DH + d]);
+  tf_vis_pack_heads<G4V_DH, G4V_W>(O, out, p, at);
 }
 
 // gate | up [P, 2 n] to bf16(bf16(gelu_tanh(gate)) * up) [P, n] (torch's gelu, approximate "tanh", on bf16).
@@ -101,7 +99,7 @@ struct G4vRows { uint width; uint weighted; float eps; };
                           constant uint& n [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
   if (p.x >= n) return;
   const float g = float(gu[ulong(p.y) * 2 * n + p.x]), u = float(gu[ulong(p.y) * 2 * n + n + p.x]);
-  const float a = tf_vis_bf(0.5f * g * (1.0f + metal::precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))));
+  const float a = tf_vis_bf(0.5f * g * (1.0f + TF_GELU_TANH_INNER(g)));
   act[ulong(p.y) * n + p.x] = bfloat(a * u);
 }
 

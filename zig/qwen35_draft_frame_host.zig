@@ -7,7 +7,6 @@ const a = std.testing.allocator;
 pub fn config() q.draft.Config {
     return .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .heads = 2, .kv_heads = 1, .head_dim = 128, .block = 8, .mask = 255, .window = 2048, .group = 16, .rank = 2, .topk = 2, .eps = 1e-6, .theta = 10000000, .taps = @splat(0), .n_taps = 1 };
 }
-
 test "Draft frames: a grown tree's node budget past the block (TF_DRAFT_NODES) stages; a chain keeps one row a depth" {
     const F = q.draft.frame;
     var c = config();
@@ -16,24 +15,28 @@ test "Draft frames: a grown tree's node budget past the block (TF_DRAFT_NODES) s
     var ctx: q.draft.Ctx = .{ .ring = .{ .d = undefined, .ptr = 0x1000, .len = 1 }, .begin = 0, .end = 100 };
     var refs = [_]*q.draft.Ctx{&ctx};
     var items = [_]lanes.drafter.Hold{.{ .stream = @ptrFromInt(0x1000), .pending = 1, .position = 101, .depth = 15 }};
-    try F.stage(c, &items, &refs, &storage);
+    const plain = try q.draft.tree.nodes();
+    try F.stage(c, plain, &items, &refs, &storage);
     items[0].depth = 16;
-    try std.testing.expectError(error.BadDraftFrame, F.stage(c, &items, &refs, &storage));
+    try std.testing.expectError(error.BadDraftFrame, F.stage(c, plain, &items, &refs, &storage));
     _ = setenv("TF_DRAFT_NODES", "24", 1);
     defer _ = unsetenv("TF_DRAFT_NODES");
+    // the budget is the drafter's, read as Draft.init reads it; staging no longer rereads the environment
+    const grown = try q.draft.tree.nodes();
     items[0].depth = 24;
-    try F.stage(c, &items, &refs, &storage);
+    try std.testing.expectError(error.BadDraftFrame, F.stage(c, plain, &items, &refs, &storage));
+    try F.stage(c, grown, &items, &refs, &storage);
     items[0].depth = 25;
-    try std.testing.expectError(error.BadDraftFrame, F.stage(c, &items, &refs, &storage));
+    try std.testing.expectError(error.BadDraftFrame, F.stage(c, grown, &items, &refs, &storage));
     items[0].depth = 24;
-    try std.testing.expectError(error.BadDraftFrame, F.stage(config(), &items, &refs, &storage));
+    try std.testing.expectError(error.BadDraftFrame, F.stage(config(), grown, &items, &refs, &storage));
 }
-
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-
 test "Draft frames: the actual drafter advertises batched holds" {
     var d: q.draft.Draft = undefined;
+    d.attn_kv = null;
+    d.gather_vec = null;
     var target: q.engine.Engine = undefined;
     target.g.hidden = 256; // the drafter's facts read the target's shape: this small one keeps its copy match
     target.g.layers = 1;
@@ -53,6 +56,7 @@ test "Draft frames: a common frame stages each stream's own ring positions and p
     try std.testing.expect(@hasDecl(q.draft, "frame"));
     if (comptime @hasDecl(q.draft, "frame")) {
         const F = q.draft.frame;
+        const nodes = try q.draft.tree.nodes();
         var storage: [F.stagedLen(2)]u8 align(8) = undefined;
         var contexts: [128]q.draft.Ctx = undefined;
         var refs: [128]*q.draft.Ctx = undefined;
@@ -62,7 +66,7 @@ test "Draft frames: a common frame stages each stream's own ring positions and p
             ref.* = ctx;
             it.* = .{ .stream = @ptrFromInt(0x1000 + i * @alignOf(lanes.Stream)), .pending = @intCast(i), .position = 2049 + i, .depth = 7 };
         }
-        try F.stage(config(), &items, &refs, &storage);
+        try F.stage(config(), nodes, &items, &refs, &storage);
         const ids = std.mem.bytesAsSlice(u32, storage[0 .. 128 * 8 * 4]);
         const segments = F.segments(&storage);
         for (items, contexts, segments[0..128], 0..) |it, ctx, sg, i| {
@@ -73,59 +77,16 @@ test "Draft frames: a common frame stages each stream's own ring positions and p
             try std.testing.expectEqual(@as(i64, @intCast(ctx.end)), sg.position);
         }
         items[127].position -= 1;
-        try std.testing.expectError(error.DraftContextBehind, F.stage(config(), &items, &refs, &storage));
+        try std.testing.expectError(error.DraftContextBehind, F.stage(config(), nodes, &items, &refs, &storage));
         items[127].position += 1;
         refs[127] = refs[0];
         items[127].position = items[0].position;
-        try std.testing.expectError(error.OverlappingDraftContexts, F.stage(config(), &items, &refs, &storage));
-        try std.testing.expectError(error.BadDraftFrame, F.stage(config(), &.{}, &.{}, &storage));
+        try std.testing.expectError(error.OverlappingDraftContexts, F.stage(config(), nodes, &items, &refs, &storage));
+        try std.testing.expectError(error.BadDraftFrame, F.stage(config(), nodes, &.{}, &.{}, &storage));
     }
 }
 
-const Record = struct {
-    var counts: [16]usize = @splat(0);
-    var max_rows: u32 = 0;
-    var uploads: usize = 0;
-    var downloads: usize = 0;
-    var waits: usize = 0;
-    var fail: bool = false;
-    var last_norm_input: u64 = 0;
-    var block: usize = 8;
-    fn launch(f: cuda.abi.Function, x: c_uint, _: c_uint, z: c_uint, threads: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
-        const id = @intFromPtr(f);
-        if (id < counts.len) counts[id] += 1;
-        if (id == 13) last_norm_input = @as(*const u64, @ptrCast(@alignCast(args.?[0].?))).*;
-        if (id == 1) max_rows = @max(max_rows, x);
-        if (id == 5) {
-            std.debug.assert(z == 9 and threads == 128);
-            if (fail) return cuda.abi.error_not_ready;
-        }
-        return cuda.abi.success;
-    }
-    fn upload(_: u64, _: ?*const anyopaque, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
-        uploads += 1;
-        return cuda.abi.success;
-    }
-    fn download(dst: ?*anyopaque, _: u64, bytes: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
-        const data = @as([*]u8, @ptrCast(dst.?))[0..bytes];
-        @memset(data, 0);
-        if (downloads == 0) {
-            const words = std.mem.bytesAsSlice(u32, data);
-            for (0..words.len / 43) |row| {
-                words[row * 43 + 2] = @intCast(17 + row / (block - 1));
-                words[row * 43 + 3] = @intCast(128 + row / (block - 1));
-                words[row * 43 + 22] = @bitCast(@as(f32, 1));
-                words[row * 43 + 23] = @bitCast(@as(f32, 0));
-            }
-        }
-        downloads += 1;
-        return cuda.abi.success;
-    }
-    fn wait(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
-        waits += 1;
-        return cuda.abi.success;
-    }
-};
+const Record = @import("qwen35_draft_record_host.zig").Record;
 fn function(d: *const cuda.Driver, id: usize) cuda.Function {
     return .{ .d = d, .handle = @ptrFromInt(id) };
 }
@@ -133,16 +94,20 @@ fn weight() cuda.qlinear.Affine4 {
     return .{ .w = 1, .s = 2, .b = 3, .n = 256, .k = 256, .npad = 256 };
 }
 
-test "Draft frames: the real hold adapter emits one frame for every stream and invalidates drafts on failure" {
-    for ([_]usize{ 8, 16 }) |block| try actualFrame(block);
+test "Draft frames: actual holds group mixed head widths and invalidate drafts on failure" {
+    for ([_]usize{ 8, 16 }) |block| try frameCase(block, .{});
 }
-fn actualFrame(block: usize) !void {
-    Record.block = block;
+const ContextCase = struct { active: bool = false, enabled: bool = false, cached: u32 = 0, depth: u32 = 3, want: ?usize = null, cohort: ?usize = null, traced: bool = false };
+pub fn frameCase(block: usize, option: ContextCase) !void {
+    const physical = option.want orelse block;
+    Record.block = physical;
     const F = q.draft.frame;
     var driver: cuda.Driver = undefined;
     driver.api.cuLaunchKernel = Record.launch;
     driver.api.cuMemcpyHtoDAsync_v2 = Record.upload;
     driver.api.cuMemcpyDtoHAsync_v2 = Record.download;
+    driver.api.cuMemcpyDtoDAsync_v2 = Record.copyDevice;
+    driver.api.cuMemcpy2DAsync_v2 = Record.copy2d;
     driver.api.cuStreamSynchronize = Record.wait;
     var e: q.engine.Engine = undefined;
     e.kit = null;
@@ -181,7 +146,11 @@ fn actualFrame(block: usize) !void {
     e.draws.topk_slices_fn = function(&driver, 9);
     e.draws.topk_merge_fn = function(&driver, 12);
     var d: q.draft.Draft = undefined;
+    d.attn_kv = null;
+    d.gather_vec = null;
     d.projection_role = .proposal;
+    d.full_head = false;
+    d.graphs = .{};
     d.frame_streams = 128;
     d.scratch_one = 0;
     d.target_taps = 0;
@@ -192,6 +161,8 @@ fn actualFrame(block: usize) !void {
     d.c.block = block;
     d.tree_nodes = try q.draft.tree.nodes(); // as Draft.init reads it
     d.streams = .empty;
+    d.trace = null;
+    d.graphs = .{ .on = option.active };
     defer d.streams.deinit(a);
     d.selection_base = 0;
     inline for (@typeInfo(@TypeOf(d.fns)).@"struct".field_names) |name| @field(d.fns, name) = function(&driver, 10);
@@ -218,29 +189,50 @@ fn actualFrame(block: usize) !void {
     d.w.successor = &book;
     var storage: [F.stagedLen(2)]u8 align(16) = undefined;
     d.staged = .{ .d = &driver, .bytes = &storage };
+    Record.staged_words = @intFromPtr(&storage) + F.words_at;
     const measured = try d.layout(false);
     d.scratch = .{ .d = &driver, .ptr = 0x100000, .len = measured };
     try std.testing.expectEqual(measured, try d.layout(true));
     try std.testing.expect(d.hp + F.max_streams * d.c.block * d.c.rank * 2 <= d.scratch.ptr + measured);
     try std.testing.expect(d.po + F.max_streams * d.c.block * d.c.heads * d.c.chunks() * 128 * 4 <= d.scratch.ptr + measured);
     var contexts: [128]q.draft.Ctx = undefined;
+    var real_streams: [128]lanes.Stream = undefined;
     var holds: [128]lanes.drafter.Hold = undefined;
     const shape: lanes.shape.Shape = .{ .parents = @constCast(&[_]i32{ -1, -1, 0, 1, 2, 2, 3 }), .depths = @constCast(&[_]u8{ 0, 0, 1, 1, 2, 2, 2 }), .ranks = @constCast(&[_]u8{ 0, 1, 0, 1, 0, 1, 0 }), .expected = 0 };
     for (&contexts, &holds, 0..) |*ctx, *it, i| {
         ctx.* = .{ .ring = .{ .d = &driver, .ptr = 0x400000 + i * 0x1000, .len = 1 }, .begin = i, .end = 2048 + i };
         it.* = .{ .stream = @ptrFromInt(0x1000 + i * @alignOf(lanes.Stream)), .pending = @intCast(i), .position = 2049 + i, .depth = @intCast(1 + i % 7), .lanes = if (i % 2 == 0) &shape else null };
+        if (option.active) {
+            real_streams[i].cached = 0; // a cold prompt has no restored cache hits, even at a long context
+            ctx.end = option.cached;
+            it.position = @as(u64, option.cached) + 1;
+            it.stream = &real_streams[i];
+            it.depth = option.depth;
+            it.lanes = null;
+        }
         try d.streams.put(a, it.stream, ctx);
     }
-    for ([_]usize{ 1, 2, 4, 8, 16, 128 }) |count| {
+    var trace_tmp: std.testing.TmpDir = undefined;
+    if (option.traced) try @import("qwen35_draft_trace_host.zig").contextSetup(Record, &d, &trace_tmp);
+    defer if (option.traced) @import("qwen35_draft_trace_host.zig").contextCleanup(&d, &contexts, &trace_tmp);
+    const adapter = q.draft.context_hold.adapt(&d, d.drafter(), option.enabled);
+    const single = [_]usize{option.cohort orelse 0};
+    const counts: []const usize = if (option.cohort != null) &single else if (option.active) &.{ 1, 4, 8 } else &.{ 1, 2, 4, 8, 16, 128 };
+    for (counts) |count| {
         Record.counts = @splat(0);
         Record.max_rows = 0;
         Record.uploads = 0;
         Record.downloads = 0;
         Record.waits = 0;
         Record.fail = false;
-        try d.drafter().hold(holds[0..count]);
+        try adapter.hold(holds[0..count]);
+        if (option.traced) try @import("qwen35_draft_trace_host.zig").contextCheck(physical, contexts[0..count], holds[0..count]);
+        try std.testing.expectEqual(@as(usize, 0), d.selection_base);
+        try std.testing.expectEqual(@intFromPtr(storage[F.words_at..].ptr), @intFromPtr(d.candidates(1).words.ptr));
+        try std.testing.expectEqual(block, d.c.block);
+        try std.testing.expectEqual(option.active, d.graphs.on);
         try std.testing.expectEqual(@as(usize, 0), Record.counts[11]);
-        try std.testing.expectEqual(@as(u32, @intCast(count * block)), Record.max_rows);
+        try std.testing.expectEqual(@as(u32, @intCast(count * physical)), Record.max_rows);
         for ([_]usize{ 1, 5, 6, 9, 12 }) |id| try std.testing.expectEqual(@as(usize, 1), Record.counts[id]);
         try std.testing.expectEqual(@as(usize, if (count == 1) 0 else 1), Record.counts[4]);
         try std.testing.expectEqual(if (count == 1) d.h + d.c.hidden * 2 else d.h2, Record.last_norm_input);
@@ -255,6 +247,7 @@ fn actualFrame(block: usize) !void {
             const held: usize = if (it.lanes != null) 7 else if (limit > 0) ctx.grown else @min(it.depth, block - 1);
             try std.testing.expectEqual(held, ctx.held_n);
             if (limit > 0 and it.lanes == null and it.depth > 0) try std.testing.expect(ctx.grown > 0);
+            if (option.active) try std.testing.expectEqual(@as(usize, 15), ctx.grown);
             for (ctx.held[0..ctx.held_n], 0..) |token, row| {
                 if (it.lanes == null and ctx.grown > 0) {
                     try std.testing.expect(token == 17 + i or token == 128 + i);
@@ -263,19 +256,152 @@ fn actualFrame(block: usize) !void {
             }
         }
     }
+    if (option.traced) return;
     Record.fail = true;
     for (contexts[0..8]) |*ctx| ctx.grown = 2;
     Record.waits = 0;
-    try std.testing.expectError(error.NotReady, d.drafter().hold(holds[0..8]));
+    try std.testing.expectError(error.NotReady, adapter.hold(holds[0..8]));
+    try std.testing.expectEqual(@as(usize, 0), d.selection_base);
+    try std.testing.expectEqual(block, d.c.block);
+    try std.testing.expectEqual(option.active, d.graphs.on);
     try std.testing.expectEqual(@as(usize, 1), Record.waits);
     for (contexts[0..8]) |ctx| {
         try std.testing.expectEqual(@as(usize, 0), ctx.held_n);
         try std.testing.expectEqual(@as(usize, 0), ctx.grown);
     }
+
+    // The pre-fix hold path sends both contexts through the full head.
+    e.head = .{ .a4 = .{ .w = 1, .s = 2, .b = 3, .n = 248320, .k = 256, .npad = 248320 } };
+    d.c.vocab = 248320;
+    d.scratch.len = try d.layout(false);
+    _ = try d.layout(true);
+    contexts[0].wide = false;
+    contexts[1].wide = true;
+    e.affine.group_fn = function(&driver, 14);
+    Record.downloads = 0;
+    Record.head_projection_count = 0;
+    Record.fail = false;
+    try d.drafter().hold(holds[0..2]);
+
+    const per = block - 1;
+    var narrow_rows: usize = 0;
+    var tail_rows: usize = 0;
+    var full_rows: usize = 0;
+    for (Record.head_projections[0..Record.head_projection_count]) |projection| {
+        switch (projection.columns) {
+            98304 => narrow_rows += @intCast(projection.rows),
+            320 => tail_rows += @intCast(projection.rows),
+            248320 => full_rows += @intCast(projection.rows),
+            else => unreachable,
+        }
+    }
+    try std.testing.expectEqual(per, full_rows);
+    try std.testing.expectEqual(per, narrow_rows);
+    try std.testing.expectEqual(per, tail_rows);
+    const bytes = 2 * per * 43 * 4;
+    var split_words: [2 * 15 * 43 * 4]u8 = undefined;
+    @memcpy(split_words[0..bytes], storage[F.words_at..][0..bytes]);
+    var split_held: [2][15]u32 = @splat(@splat(0));
+    var split_n: [2]usize = undefined;
+    for (contexts[0..2], 0..) |ctx, i| {
+        split_n[i] = ctx.held_n;
+        @memcpy(split_held[i][0..ctx.held_n], ctx.held[0..ctx.held_n]);
+    }
+    try std.testing.expectEqual(@as(usize, 3), Record.downloads);
+    d.full_head = true;
+    Record.downloads = 0;
+    Record.head_projection_count = 0;
+    narrow_rows = 0;
+    tail_rows = 0;
+    full_rows = 0;
+    try d.drafter().hold(holds[0..2]);
+    for (Record.head_projections[0..Record.head_projection_count]) |projection| switch (projection.columns) {
+        98304 => narrow_rows += @intCast(projection.rows),
+        320 => tail_rows += @intCast(projection.rows),
+        248320 => full_rows += @intCast(projection.rows),
+        else => unreachable,
+    };
+    try std.testing.expectEqual(@as(usize, 2), Record.downloads);
+    try std.testing.expectEqual(2 * per, full_rows);
+    try std.testing.expectEqual(@as(usize, 0), narrow_rows + tail_rows);
+    try std.testing.expectEqualSlices(u8, split_words[0..bytes], storage[F.words_at..][0..bytes]);
+    for (contexts[0..2], 0..) |ctx, i| {
+        try std.testing.expectEqual(split_n[i], ctx.held_n);
+        try std.testing.expectEqualSlices(u32, split_held[i][0..ctx.held_n], ctx.held[0..ctx.held_n]);
+    }
+    if (block == 16) try traceRounds(&d, contexts[0..2], holds[0..2]);
+}
+
+fn traceRounds(d: *q.draft.Draft, contexts: []q.draft.Ctx, source: []lanes.drafter.Hold) !void {
+    const prior_block = Record.block;
+    Record.block = 16;
+    defer Record.block = prior_block;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var first = try lanes.Stream.init(a, .{ .id = "first", .prompt = &.{1}, .max_new = 8 });
+    defer first.deinit(a);
+    var second = try lanes.Stream.init(a, .{ .id = "second", .prompt = &.{1}, .max_new = 8 });
+    defer second.deinit(a);
+    contexts[0].end = 2048;
+    contexts[1].end = 2049;
+    try d.streams.put(a, &first, &contexts[0]);
+    try d.streams.put(a, &second, &contexts[1]);
+    defer {
+        if (comptime @hasField(q.draft.Ctx, "trace_snapshot")) for (contexts) |*ctx| ctx.trace_snapshot.deinit(a);
+    }
+    var holds: [2]lanes.drafter.Hold = undefined;
+    @memcpy(&holds, source);
+    holds[0].stream = &first;
+    holds[1].stream = &second;
+    holds[0].lanes = null;
+    holds[0].depth = 1;
+    holds[1].depth = 1;
+    // The shared trace fixture absorbs at 2048, independent of the context-hold cell.
+    holds[0].position = 2049;
+    holds[1].position = 2050;
+    holds[0].sampling = .{ .seed = 0x123456789abcdef, .temperature = 0.75 };
+    holds[1].sampling = .{ .seed = 0x76543210, .temperature = 1.25 };
+    try @import("qwen35_draft_trace_host.zig").run(Record, d, &holds, tmp);
+    try traceSaveFailure(d, &holds, tmp);
+}
+
+fn traceSaveFailure(d: *q.draft.Draft, holds: *const [2]lanes.drafter.Hold, tmp: std.testing.TmpDir) !void {
+    const t = try @import("qwen35_draft_trace_host.zig").enableTrace(d, tmp, "failed.jsonl");
+    defer q.draft.trace.drop(&d.trace);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    d.gpa = failing.allocator();
+    defer d.gpa = a;
+    Record.fail = false;
+    Record.downloads = 0;
+    var failed_hold = holds[0];
+    failed_hold.position = d.streams.get(failed_hold.stream).?.end + 1;
+    try d.drafter().hold(&.{failed_hold});
+    if (comptime @hasField(q.draft.trace.Trace, "dropped")) {
+        try std.testing.expectEqual(@as(u64, 1), t.dropped);
+        try std.testing.expect(t.broken);
+    }
+    try std.testing.expect(!d.streams.get(holds[0].stream).?.trace_active);
+    const accepted = [_]u32{41};
+    const item: lanes.drafter.Absorb = .{
+        .stream = failed_hold.stream,
+        .features = .{ .buffer = 1, .rows = 0, .row_bytes = 0, .space = .device, .dtype = .bf16 },
+        .start = failed_hold.position - 1,
+        .follow = &accepted,
+        .offered = 1,
+        .prompt = false,
+    };
+    try d.drafter().absorb(&.{item});
+    if (comptime @hasField(q.draft.trace.Trace, "dropped")) try std.testing.expectEqual(@as(u64, 1), t.dropped);
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/failed.jsonl", .{tmp.sub_path});
+    defer a.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1));
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(usize, 0), bytes.len);
 }
 
 test {
     _ = @import("qwen35_draft_equality.zig");
+    _ = @import("qwen35_draft_frame_mixed_host.zig");
     _ = @import("qwen35_draft_graphs_host.zig");
 }
 
@@ -374,6 +500,8 @@ test "Draft frames: the geometry refusal precedes the request's own state" {
 test "Draft frames: enlarged frame byte counts reject overflow" {
     try std.testing.expectError(error.Overflow, q.draft.frame.stagedBytes(std.math.maxInt(usize)));
     var d: q.draft.Draft = undefined;
+    d.attn_kv = null;
+    d.gather_vec = null;
     d.projection_role = .proposal;
     d.frame_streams = 128;
     d.scratch_one = 0;

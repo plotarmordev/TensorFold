@@ -4,8 +4,10 @@ const platform = @import("sys");
 const posix = platform.posix;
 const Allocator = std.mem.Allocator;
 const log = @import("log.zig");
+const output = @import("confidential_output.zig");
 const deadline = @import("http_deadline.zig");
 const scope = @import("auth_scope.zig");
+const request_ids = @import("request_id.zig");
 
 pub const max_line = 65536;
 pub const max_headers = 100;
@@ -20,10 +22,8 @@ pub const Timeouts = struct {
 };
 
 pub const IoError = error{ Closed, Timeout };
-
 /// What reading a request head ended with.
 pub const Outcome = enum { ready, handled, closed };
-
 /// Fired once per request at its first final status (>= 200), for the key-labelled request counter.
 pub const StatusHook = struct {
     ctx: *anyopaque,
@@ -35,7 +35,6 @@ pub const ReadHooks = struct {
     now: *const fn (*anyopaque) i64,
     read: *const fn (*anyopaque, []u8, i32) IoError!usize,
 };
-
 /// A cancellation check that replaces ``peerGone``'s socket probe.
 pub const GoneHook = struct { ctx: *anyopaque, call: *const fn (*anyopaque) bool };
 
@@ -77,8 +76,13 @@ pub const Conn = struct {
     hook: ?StatusHook = null,
     broken: bool = false,
     quiet_log: bool = false,
+    /// --confidential's per-request state (confidential_output.zig).
+    hidden: output.State = .{},
     /// Answers ``peerGone`` in place of the socket probe (a WebSocket session reads its own frames).
     gone_hook: ?GoneHook = null,
+    /// This reply's X-Request-Id: the client's valid one, else the id a handler names, else a new ``req_`` id.
+    request_id: []const u8 = "",
+    fresh_id: [36]u8 = undefined,
 
     pub fn init(gpa: Allocator, fd: posix.socket_t, peer: []const u8) !Conn {
         return .{ .fd = fd, .peer = peer, .gpa = gpa, .buf = try gpa.alloc(u8, 2 * max_line + 8192) };
@@ -88,7 +92,6 @@ pub const Conn = struct {
         c.gpa.free(c.buf);
         c.out.deinit(c.gpa);
     }
-
     /// Reads what the socket has into the buffer, waiting up to ``timeout_ms``; 0 is EOF.
     pub fn readSome(c: *Conn, timeout_ms: i32) IoError!usize {
         if (c.start == c.end) {
@@ -110,7 +113,6 @@ pub const Conn = struct {
         c.end += got;
         return got;
     }
-
     /// The bytes read but not yet consumed.
     pub fn pending(c: *const Conn) []u8 {
         return c.buf[c.start..c.end];
@@ -124,6 +126,7 @@ pub const Conn = struct {
 
     /// Waits up to `wait` ms for input; with no request in progress it wakes each second to ask ``shed``.
     fn awaitInput(c: *Conn, wait: i32) IoError!void {
+        if (c.fd < 0) return error.Closed;
         var fds = [_]posix.pollfd{.{ .fd = c.fd, .events = posix.POLL.IN, .revents = 0 }};
         var left = wait;
         while (true) {
@@ -246,6 +249,9 @@ pub const Conn = struct {
         c.id = null;
         c.counted = false;
         c.response_complete = false;
+        c.hidden.serial = output.nextSerial();
+        c.request_id = "";
+        log.requestId("");
         const raw = c.readLine(a, max_line + 1, if (idle) c.timeouts.idle_ms else c.timeouts.read_ms) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -264,7 +270,14 @@ pub const Conn = struct {
             c.close = true;
             return .closed;
         }
-        return c.parseRequest(a, raw);
+        const outcome = try c.parseRequest(a, raw);
+        if (outcome == .ready) request_ids.adopt(c);
+        return outcome;
+    }
+
+    /// The id the server holds this request by, for its X-Request-Id unless the client sent one or a reply began.
+    pub fn nameRequest(c: *Conn, id: []const u8) void {
+        if (c.request_id.len == 0) c.request_id = id;
     }
 
     fn parseRequest(c: *Conn, a: Allocator, raw: []const u8) Allocator.Error!Outcome {
@@ -361,14 +374,17 @@ pub const Conn = struct {
     pub fn startResponse(c: *Conn, code: u16, phrase: ?[]const u8) Allocator.Error!void {
         c.response_complete = false;
         c.out.clearRetainingCapacity();
-        if (c.quiet_log) c.quiet_log = false else log.request(c, code);
+        c.hidden = .{ .serial = c.hidden.serial, .status = code };
+        if (c.quiet_log) c.quiet_log = false else if (output.active()) c.hidden.access_due = true else log.request(c, code);
         if (code >= 200 and !c.counted) {
             c.counted = true;
             if (c.hook) |h| h.call(h.ctx, c, code);
         }
         if (std.mem.eql(u8, c.version, "HTTP/0.9")) return;
+        if (c.request_id.len == 0) c.request_id = request_ids.fresh(&c.fresh_id);
         var date: [40]u8 = undefined;
-        try c.out.print(c.gpa, "HTTP/1.1 {d} {s}\r\nServer: TensorFold\r\nDate: {s}\r\n", .{ code, phrase orelse reason(code), httpDate(&date) });
+        const said = if (output.active()) reason(code) else phrase orelse reason(code); // confidential: standard only
+        try c.out.print(c.gpa, "HTTP/1.1 {d} {s}\r\nServer: TensorFold\r\nDate: {s}\r\nX-Request-Id: {s}\r\n", .{ code, said, httpDate(&date), c.request_id });
         if (c.cors_origin) |origin| {
             try c.addHeader("Access-Control-Allow-Origin", origin);
         }
@@ -385,8 +401,11 @@ pub const Conn = struct {
 
     /// Ends the head and sends it with ``body``.
     pub fn finish(c: *Conn, body: []const u8) error{Closed}!void {
+        var fixed: ?[]const u8 = null;
+        defer if (fixed) |f| c.gpa.free(f);
+        if (output.active()) fixed = output.head(c, body) catch return c.fail();
         if (!std.mem.eql(u8, c.version, "HTTP/0.9")) c.out.appendSlice(c.gpa, "\r\n") catch return c.fail();
-        c.out.appendSlice(c.gpa, body) catch return c.fail();
+        c.out.appendSlice(c.gpa, fixed orelse body) catch return c.fail();
         try c.writeAll(c.out.items);
         c.out.clearRetainingCapacity();
         c.response_complete = true;
@@ -465,7 +484,7 @@ fn headerValue(value: []const u8) bool {
     return true;
 }
 
-fn parseVersion(v: []const u8) ?[2]u64 {
+pub fn parseVersion(v: []const u8) ?[2]u64 {
     if (!std.mem.startsWith(u8, v, "HTTP/")) return null;
     var parts = std.mem.splitScalar(u8, v[5..], '.');
     const major = parts.next() orelse return null;
@@ -483,6 +502,7 @@ fn parseVersion(v: []const u8) ?[2]u64 {
 pub fn reason(code: u16) []const u8 {
     return switch (code) {
         100 => "Continue",
+        101 => "Switching Protocols",
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -491,6 +511,7 @@ pub fn reason(code: u16) []const u8 {
         414 => "URI Too Long",
         429 => "Too Many Requests",
         422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -575,13 +596,4 @@ fn htmlEscape(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
         else => try out.append(a, ch),
     };
     return out.items;
-}
-
-test "versions and repr" {
-    try std.testing.expectEqual([2]u64{ 1, 1 }, parseVersion("HTTP/1.1").?);
-    try std.testing.expect(parseVersion("HTTP/1") == null);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectEqualStrings("\"a'b\"", try pyRepr(arena.allocator(), "a'b"));
-    try std.testing.expectEqualStrings("'\\x7f\\xa0\xc3\xa9\\t'", try pyRepr(arena.allocator(), "\x7f\xa0\xe9\t"));
 }

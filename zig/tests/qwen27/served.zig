@@ -18,6 +18,7 @@ const Box = struct {
         defer b.mutex.unlock(b.io);
         switch (value.*) {
             .prefilled => {},
+            .progress => {},
             .logprobs, .prompt_logprobs, .audio => {},
             .tokens => |ids| b.tokens.appendSlice(b.a, ids) catch {},
             .finished => |f| {
@@ -58,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var box = Box{ .a = a, .io = init.io };
     var why: []const u8 = "";
-    const served = host.attach(a, init.io, model, null, .{ .context = 256, .streams = 1, .cache_gib = 0 }, a, &why) catch |err| {
+    const served = host.attach(a, init.io, model, null, .{ .context = 256, .streams = 1, .cache_gib = 0 }, a, &why, null, null) catch |err| {
         std.debug.print("served host: {s}\n", .{why});
         return err;
     };

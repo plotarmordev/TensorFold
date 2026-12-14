@@ -1,16 +1,16 @@
 #pragma once
 
+#include "common/arch.hpp"
 // Inkling 2's attention tile on HIP: a wave a (row, head) pair, shared K/V tiles, the same steps on every path.
 
-#include <hip/hip_runtime.h>
-#include <cstdint>
+#include "inkling2/zmath.hpp"
 #include <math.h>
 
 namespace ink2 {
 
 constexpr int kDim = 128;
 constexpr int kRel = 16;
-constexpr int kExtent = 1024;
+constexpr int kTabRow = 1024;  // distances a bias-table row holds: a layer's extent fills its first, zeros the rest
 constexpr int kKeys = 64;
 constexpr int kSub = 1024;
 constexpr int kWaves = 4;        // pairs a block on the decode paths (tiles of 4 pairs)
@@ -35,8 +35,8 @@ struct Tile {
 };
 
 __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
-__device__ __forceinline__ float lo16(uint32_t w) { return __uint_as_float(w << 16); }
-__device__ __forceinline__ float hi16(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
+using ink2z::hi16;
+using ink2z::lo16;
 
 // Round to nearest even; NaN to 0x7fc0.
 __device__ __forceinline__ uint16_t tobf(float f) {
@@ -120,7 +120,7 @@ __device__ __forceinline__ float score(float dot, int kp, int live_lo, int live_
                                        float scale) {
     if (kp < live_lo || kp > live_hi) return -INFINITY;
     const int d = pos - kp;
-    const float bias = d < kExtent ? bf(trow[d]) : 0.0f;
+    const float bias = d < kTabRow ? bf(trow[d]) : 0.0f;
     return (dot * scale + bias) * kLog2e;
 }
 
@@ -153,7 +153,7 @@ __device__ __forceinline__ void tileStep(const uint32_t* ks, const uint32_t* vs,
     const uint32_t* vcol = vs + 2 * lane;
     for (int j = live_lo - kt; j <= live_hi - kt; ++j) {
         const int from = __float_as_int(j < 32 ? pa : pb);
-        const float p = __int_as_float(__builtin_amdgcn_readlane(from, j & 31));
+        const float p = __int_as_float(__shfl(from, j & 31, 32));
         const uint32_t v0 = vcol[j * kVRow], v1 = vcol[j * kVRow + 1];
         acc[0] += p * lo16(v0);
         acc[1] += p * hi16(v0);
@@ -181,7 +181,7 @@ __device__ __forceinline__ void attnTile(Ptrs p, const Seg s, int m0, int kvh, i
     const int b_lo = c * g.chunk + sub * kSub, b_hi = b_lo + (g.split ? kSub : g.chunk) - 1;
     if (b_lo > tile_hi || b_hi < tile_lo) return;
     // a wave's pair: uniform values, so the P.V loop's bounds and readlane's lane sit in scalar registers
-    const int w = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x) >> 5);
+    const int w = tf::subwave_id(static_cast<int>(threadIdx.x));
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int mr = m0 + w;
     const bool ok = mr < total;
@@ -191,7 +191,7 @@ __device__ __forceinline__ void attnTile(Ptrs p, const Seg s, int m0, int kvh, i
     const size_t prow = static_cast<size_t>(s.row0 + lr) * g.heads + kvh * group + (ok ? mr % group : 0);
     float* qw = qs + w * kDim;
     for (int i = 0; i < 4; ++i) qw[lane * 4 + i] = ok ? bf(p.q[prow * kDim + lane * 4 + i]) : 0.0f;
-    const uint16_t* trow = p.tab + prow * kExtent;
+    const uint16_t* trow = p.tab + prow * kTabRow;
     const size_t head_base = s.off + static_cast<size_t>(kvh) * g.ring * kDim;
     const int part = FOLD ? kSub : b_hi - b_lo + 1;
     const int k_lo = max(b_lo, tile_lo), k_hi = min(b_hi, tile_hi);

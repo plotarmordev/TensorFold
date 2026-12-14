@@ -301,6 +301,70 @@ test "prompt cache flush: parse allocation failure with retain text or escapes s
     }
 }
 
+test "switch: without --allow-switch a flush during a stop is neither counted nor refused" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e: Engine = .{};
+    const srv = try serve(e.engine(), null);
+    defer srv.deinit();
+    try t.expect(srv.switch_state == null); // the flag-off server: no lease exists to take
+    srv.draining.store(true, .seq_cst);
+    defer srv.draining.store(false, .seq_cst);
+    const before = srv.generating.load(.seq_cst);
+    const got = try call(srv, a, .{});
+    try t.expectEqual(@as(u16, 200), got.status); // main's flush, not a 503 engine_switching
+    try t.expectEqualStrings("prompt_cache.flush", got.body.strField("object").?);
+    try t.expectEqual(before, srv.generating.load(.seq_cst)); // never appears in requests_in_progress
+    try t.expectEqual(@as(u32, 1), e.asks); // and it still reaches the engine
+}
+
+test "switch: with --allow-switch a flush during a stop or a switch is still refused as engine_switching" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e: Engine = .{};
+    const srv = try serve(e.engine(), null);
+    defer srv.deinit();
+    var sw: @import("model_switch.zig").Switch = .{ .re = undefined };
+    srv.switch_state = &sw;
+    defer srv.switch_state = null;
+    var manager: @import("idle_unload.zig").Manager = .{
+        .gpa = t.allocator,
+        .io = t.io,
+        .args = .{},
+        .re = undefined,
+        .dir = "",
+        .model_type = "",
+        .idle_s = 3600,
+        .last_activity_ns = 12345,
+    };
+    srv.idle_manager = &manager;
+    defer srv.idle_manager = null;
+    const idle_before = manager.last_activity_ns;
+    const active_before = manager.active;
+    // a stop's drain: the lease protects the engine the stop is about to tear down
+    srv.draining.store(true, .seq_cst);
+    const before = srv.generating.load(.seq_cst);
+    const stopped = try call(srv, a, .{});
+    try t.expectEqual(@as(u16, 503), stopped.status);
+    try t.expectEqualStrings("engine_switching", code(stopped.body));
+    try t.expect(std.mem.indexOf(u8, stopped.body.get("error").?.strField("message").?, "a model switch is under way") != null);
+    try t.expectEqual(before, srv.generating.load(.seq_cst));
+    try t.expectEqual(idle_before, manager.last_activity_ns);
+    try t.expectEqual(active_before, manager.active); // a refused lease leaves no count behind
+    // a live switch: same refusal while the state is between models
+    srv.draining.store(false, .seq_cst);
+    sw.state.store(.loading, .seq_cst);
+    const switching = try call(srv, a, .{});
+    try t.expectEqual(@as(u16, 503), switching.status);
+    try t.expectEqualStrings("engine_switching", code(switching.body));
+    try t.expectEqual(before, srv.generating.load(.seq_cst));
+    try t.expectEqual(idle_before, manager.last_activity_ns);
+    try t.expectEqual(active_before, manager.active);
+    try t.expectEqual(@as(u32, 0), e.asks); // neither refusal touched the engine
+}
+
 /// Count allocation calls, then fail one chosen call while allowing the reply's later allocations.
 const FailOnce = struct {
     child: Allocator,
@@ -340,3 +404,30 @@ const FailOnce = struct {
         of(ctx).child.rawFree(old, alignment, ra);
     }
 };
+
+test "security: prompt cache flush: a caller that may not flush is refused before a large body is read" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e: Engine = .{};
+    const srv = try serve(e.engine(), null);
+    defer srv.deinit();
+    for ([_]usize{ 2, 100 * 1024 }) |size| {
+        const body = try a.alloc(u8, size);
+        @memset(body, ' ');
+        var wire: Wire = .{ .a = a };
+        var headers = [_]http.Header{.{ .name = "Content-Length", .value = try std.fmt.allocPrint(a, "{d}", .{size}) }};
+        var conn: http.Conn = .{ .fd = -1, .peer = "10.1.2.3", .buf = body, .end = size, .gpa = a, .version = "HTTP/1.1", .method = "POST", .path = flush.path, .headers = &headers, .write_hooks = .{ .ctx = &wire, .write = Wire.write }, .close = false };
+        routes.dispatch(srv, &conn, a);
+        try t.expect(std.mem.startsWith(u8, wire.bytes.items, "HTTP/1.1 403 "));
+        try t.expect(std.mem.indexOf(u8, wire.bytes.items, "loopback_only") != null);
+        if (size > http_body.unread_limit) {
+            try t.expectEqual(@as(usize, 0), conn.start); // main: all 100 KiB read before the refusal
+            try t.expect(conn.close); // its unread bytes never become a request
+        } else {
+            try t.expectEqual(size, conn.start); // a small body is taken, so the connection stays in step
+            try t.expect(!conn.close);
+        }
+    }
+    try t.expectEqual(@as(u32, 0), e.asks);
+}

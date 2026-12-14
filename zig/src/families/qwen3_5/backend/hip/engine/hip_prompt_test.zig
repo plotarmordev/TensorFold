@@ -63,7 +63,7 @@ const Drawer = struct {
     }
 };
 
-fn setCurrent(_: abi.Context) callconv(.c) abi.Result {
+fn setDevice(_: abi.Device) callconv(.c) abi.Result {
     return 0;
 }
 
@@ -183,7 +183,7 @@ fn run(final: bool, rows: usize, world: usize, hook: bool, cancel_inside: bool) 
 
     var lane: Lane = .{};
     var rec: Record = .{ .flag = &flag, .world = world, .cancel_inside = cancel_inside };
-    inert.runtime.api.hipCtxSetCurrent = setCurrent;
+    inert.runtime.api.hipSetDevice = setDevice;
     var fake: Fake = .{
         .gpa = T.allocator,
         .e = .{ .ctx = .{ .r = &inert.runtime, .device = 0, .handle = null } },
@@ -300,7 +300,7 @@ test "a readout begins at row 0 with no cuts while the tree would resume a plain
 test "a test's cut rows fix every piece end, which the recorder lists" {
     var e: @import("engine.zig").Engine = undefined;
     e.o = .{ .cut_rows = 300 };
-    e.weights.embed = .{ .mlx = undefined }; // a quantized checkpoint: the chunk rule reads only the format
+    e.weights.embed = .{ .core = .{ .mlx = undefined } }; // a quantized checkpoint: the chunk rule reads only the format
     var h: source.Hip = undefined;
     h.gpa = T.allocator;
     h.e = &e;
@@ -348,7 +348,7 @@ test "a readout's piece stays the chunk while another lane decodes; a plain prom
 test "alone a plain prompt takes the engine's prompt rows; a readout keeps the chunk, a decoder's neighbour the fill rows" {
     var e: @import("engine.zig").Engine = undefined;
     e.o = .{ .prompt_rows = 4096, .policy = .{ .prefill_step = 4096 } }; // as a lone gfx1151 opens
-    e.weights.embed = .{ .mlx = undefined };
+    e.weights.embed = .{ .core = .{ .mlx = undefined } };
     var h: source.Hip = undefined;
     h.gpa = T.allocator;
     h.e = &e;
@@ -374,7 +374,7 @@ test "alone a plain prompt takes the engine's prompt rows; a readout keeps the c
 test "a bf16 checkpoint, and an engine opened for longer passes than its policy's rows, keep the chunk" {
     var e: @import("engine.zig").Engine = undefined;
     e.o = .{ .prompt_rows = 4096, .policy = .{ .prefill_step = 4096 } };
-    e.weights.embed = .{ .bf16 = undefined }; // rocBLAS products: their bits follow the rows of a piece
+    e.weights.embed = .{ .core = .{ .bf16 = undefined } }; // rocBLAS products: their bits follow the rows of a piece
     var h: source.Hip = undefined;
     h.gpa = T.allocator;
     h.e = &e;
@@ -385,7 +385,7 @@ test "a bf16 checkpoint, and an engine opened for longer passes than its policy'
     plain.readout = null;
     try T.expectEqual(prefix.chunk, try h.reach(&plain, 0, 9000));
     e.o = .{ .prompt_rows = 9000 }; // a check's longest prompt under the plain policy
-    e.weights.embed = .{ .mlx = undefined };
+    e.weights.embed = .{ .core = .{ .mlx = undefined } };
     try T.expectEqual(prefix.chunk, try h.reach(&plain, 0, 9000));
 }
 
@@ -398,7 +398,7 @@ test "every piece of a readout, the last too, goes to its readout with no projec
     defer s.deinit(T.allocator);
     var lane: Lane = .{};
     var rec: Record = .{ .flag = &flag };
-    inert.runtime.api.hipCtxSetCurrent = setCurrent;
+    inert.runtime.api.hipSetDevice = setDevice;
     var fake: Fake = .{
         .gpa = T.allocator,
         .e = .{ .ctx = .{ .r = &inert.runtime, .device = 0, .handle = null } },

@@ -89,12 +89,16 @@ pub fn counting(m: MemInfo, zones: ?[]const u8) MemInfo {
 
 /// Pinned host-cache room, after the CUDA streams when memory is unified.
 pub fn hostCacheBytes(a: std.mem.Allocator, io: std.Io, asked: ?f64, room: u64, streams: u64, unified: bool) u64 {
-    const m = if (@import("builtin").os.tag == .windows) windowsMem() orelse return 0 else blk: {
-        const text = procText(a, io, "/proc/meminfo") orelse return 0;
-        const zones = procText(a, io, "/proc/zoneinfo");
-        break :blk counting(meminfo(text) orelse return 0, zones);
-    };
+    const m = hostMemory(a, io) orelse return 0;
     return hostCacheBudget(asked, m.available, room, streams, unified);
+}
+
+/// This host's own memory counters (meminfo, or GlobalMemoryStatusEx), which the switch's host domain reads.
+pub fn hostMemory(a: std.mem.Allocator, io: std.Io) ?MemInfo {
+    if (@import("builtin").os.tag == .windows) return windowsMem();
+    const text = procText(a, io, "/proc/meminfo") orelse return null;
+    const zones = procText(a, io, "/proc/zoneinfo");
+    return counting(meminfo(text) orelse return null, zones);
 }
 
 /// Half the remaining room, with the old default as a floor, never beyond the room.
@@ -394,8 +398,8 @@ pub fn readPool(a: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, prob
     };
     const available = counting(measured, zones);
     const free = boundFree(host_counts, available.available, card.free, 0);
-    const reserve_text = if (std.c.getenv("TENSORFOLD_MEMORY_RESERVE_GIB")) |p| std.mem.span(p) else null;
-    const limit_text = if (std.c.getenv("TENSORFOLD_CUDA_MEMORY_LIMIT_GB")) |p| std.mem.span(p) else null;
+    const reserve_text = @import("sys").environment.rawText("TENSORFOLD_MEMORY_RESERVE_GIB");
+    const limit_text = @import("sys").environment.rawText("TENSORFOLD_CUDA_MEMORY_LIMIT_GB");
     const reserve = reserveBytes(reserve_text, available.total, unified) catch {
         problem.* = try std.fmt.allocPrint(a, "TENSORFOLD_MEMORY_RESERVE_GIB={s}: a number of GiB from {d} to the memory's size", .{ reserve_text orelse "", floor(unified).least });
         return null;

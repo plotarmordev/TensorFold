@@ -108,10 +108,10 @@ test "speech arriving during the prompt encoder, denoising or the decoder holds 
     const latent = try a.alloc(f32, try h3.host.latentLength(20, 28));
     for (latent, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 17)) / 8 - 1;
     const pixels = try a.alloc(f32, 3 * 20 * 28 * h3.vae.cell_pixels * h3.vae.cell_pixels);
-    _ = try d.decode(a, &config, latent, 20, 28, 2, 1, pixels, null);
+    _ = try d.decode(a, &config, latent, 20, 28, 2, 1, pixels);
     const held_pixels = try a.alloc(f32, pixels.len);
     d.give_way = Arrival.at(io, lock, 2, hold_ms); // after the first of four tiles
-    const took = try d.decode(a, &config, latent, 20, 28, 2, 1, held_pixels, null);
+    const took = try d.decode(a, &config, latent, 20, 28, 2, 1, held_pixels);
     try Arrival.join();
     try testing.expect(took.paused >= least);
     try testing.expectEqualSlices(f32, pixels, held_pixels);
@@ -137,14 +137,14 @@ test "speech arriving during the prompt encoder, denoising or the decoder holds 
     }
     f.folder.turn = .{ .io = io, .at = lock };
     const case = &f.cases[0].case;
-    var b = try server.Binding.init(testing.allocator, &f.folder, case, f.cases[0].tags, null, null);
+    var b = try server.Binding.init(testing.allocator, &f.folder, case, f.cases[0].tags, &.{});
     defer b.release();
     const velocity = try a.alloc(f32, case.noise.len);
-    _ = try b.model.forward(case.noise, &.{}, 0, null, velocity, &.{});
+    _ = try b.model.forward(case.noise, &.{}, 0, velocity, &.{});
     const held_velocity = try a.alloc(f32, velocity.len);
     // the third probe, after `mark` and the forward's first yield: speech arrives once the first block is submitted
     b.model.give_way = Arrival.at(io, lock, 3, hold_ms);
-    const step = try b.model.forward(case.noise, &.{}, 0, null, held_velocity, &.{});
+    const step = try b.model.forward(case.noise, &.{}, 0, held_velocity, &.{});
     try Arrival.join();
     try testing.expect(step.paused >= least and !step.timing_valid);
     try testing.expectEqualSlices(f32, velocity, held_velocity);
@@ -153,13 +153,13 @@ test "speech arriving during the prompt encoder, denoising or the decoder holds 
     @memset(out, 0);
     b.model.give_way = Arrival.at(io, lock, 3 + b.model.blocks.len, hold_ms);
     Arrival.watched = out;
-    const last = try b.model.forward(case.noise, &.{}, 0, null, held_velocity, &.{});
+    const last = try b.model.forward(case.noise, &.{}, 0, held_velocity, &.{});
     try Arrival.join();
     try testing.expect(Arrival.untouched and last.paused >= least and !last.timing_valid);
     try testing.expectEqualSlices(f32, velocity, held_velocity);
     // the probe after the final command buffer is waited: speech arriving then does not hold a finished step
     b.model.give_way = Arrival.at(io, lock, 4 + b.model.blocks.len, hold_ms);
-    const done = try b.model.forward(case.noise, &.{}, 0, null, held_velocity, &.{});
+    const done = try b.model.forward(case.noise, &.{}, 0, held_velocity, &.{});
     try Arrival.join();
     try testing.expect(done.paused == 0 and !done.timing_valid);
     try testing.expectEqualSlices(f32, velocity, held_velocity);

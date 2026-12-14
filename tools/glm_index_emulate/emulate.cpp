@@ -51,6 +51,119 @@ inline void mma16816(float* c, const uint32_t* a, const uint32_t* b) {  // m16n8
 #define asm(...)
 #include "../../zig/kernels/cuda/glm_glue_rows.cuh"
 #undef asm
+#if EMU_USE_FIBERS
+extern "C" __attribute__((noinline, naked)) void emu_fiber_switch(void** from_sp, void* to_sp) {
+#if defined(__x86_64__)
+  __asm__ volatile(
+      "pushq %%rbp\n"
+      "pushq %%rbx\n"
+      "pushq %%r12\n"
+      "pushq %%r13\n"
+      "pushq %%r14\n"
+      "pushq %%r15\n"
+      "movq %%rsp, (%%rdi)\n"
+      "movq %%rsi, %%rsp\n"
+      "popq %%r15\n"
+      "popq %%r14\n"
+      "popq %%r13\n"
+      "popq %%r12\n"
+      "popq %%rbx\n"
+      "popq %%rbp\n"
+      "retq\n" ::
+          : "memory");
+#elif defined(__aarch64__)
+  __asm__ volatile(
+      "sub sp, sp, #160\n"
+      "stp x19, x20, [sp, #0]\n"
+      "stp x21, x22, [sp, #16]\n"
+      "stp x23, x24, [sp, #32]\n"
+      "stp x25, x26, [sp, #48]\n"
+      "stp x27, x28, [sp, #64]\n"
+      "stp x29, x30, [sp, #80]\n"
+      "stp d8,  d9,  [sp, #96]\n"
+      "stp d10, d11, [sp, #112]\n"
+      "stp d12, d13, [sp, #128]\n"
+      "stp d14, d15, [sp, #144]\n"
+      "mov x9, sp\n"
+      "str x9, [x0]\n"
+      "mov sp, x1\n"
+      "ldp x19, x20, [sp, #0]\n"
+      "ldp x21, x22, [sp, #16]\n"
+      "ldp x23, x24, [sp, #32]\n"
+      "ldp x25, x26, [sp, #48]\n"
+      "ldp x27, x28, [sp, #64]\n"
+      "ldp x29, x30, [sp, #80]\n"
+      "ldp d8,  d9,  [sp, #96]\n"
+      "ldp d10, d11, [sp, #112]\n"
+      "ldp d12, d13, [sp, #128]\n"
+      "ldp d14, d15, [sp, #144]\n"
+      "add sp, sp, #160\n"
+      "ret\n" ::
+          : "memory");
+#endif
+}
+
+static const std::function<void()>* active_kernel = nullptr;
+extern "C" [[noreturn]] void emu_fiber_trampoline() {
+  (*active_kernel)();
+  emu::finish_fiber();
+}
+
+static void* init_fiber_stack(uint8_t* base) {
+  uint8_t* top = base + emu::STACK_BYTES;
+#if defined(__x86_64__)
+  uintptr_t* frame = reinterpret_cast<uintptr_t*>(top - 64);
+  std::memset(frame, 0, 64);
+  frame[6] = reinterpret_cast<uintptr_t>(&emu_fiber_trampoline);
+  return frame;
+#elif defined(__aarch64__)
+  uintptr_t* frame = reinterpret_cast<uintptr_t*>(top - 160);
+  std::memset(frame, 0, 160);
+  frame[11] = reinterpret_cast<uintptr_t>(&emu_fiber_trampoline);
+  return frame;
+#endif
+}
+
+// every block of the grid in turn, its threads as cooperative single-OS-thread fibers (zero barrier futex contention)
+static void run_grid(unsigned gx, unsigned gy, int threads, const std::function<void()>& kernel) {
+  struct alignas(16) FiberStack { uint8_t bytes[emu::STACK_BYTES]; };
+  static std::vector<FiberStack> stacks;
+  if ((int)stacks.size() < threads) stacks.resize((size_t)threads);
+  active_kernel = &kernel;
+  for (unsigned by = 0; by < gy; by++)
+    for (unsigned bx = 0; bx < gx; bx++) {
+      blockIdx = {bx, by, 0};
+      blockDim = {(unsigned)threads, 1, 1};
+      for (int t = 0; t < threads; t++) {
+        emu::state[t] = emu::RUN;
+        emu::fiber_sp[t] = init_fiber_stack(stacks[(size_t)t].bytes);
+      }
+      for (;;) {
+        for (int base = 0; base < threads; base += 32) {
+          const int wlen = std::min(32, threads - base);
+          uint32_t mask = 0;
+          for (int l = 0; l < wlen; l++)
+            if (emu::state[base + l] == emu::RUN) mask |= 1u << l;
+          if (mask == 0) continue;
+          emu::warp_base = base;
+          emu::warp_run_mask = mask;
+          emu::warp_bar_mask = 0;
+          const int first = base + __builtin_ctz(mask);
+          emu::cur = first;
+          threadIdx = {(unsigned)first, 0, 0};
+          emu_fiber_switch(&emu::main_sp, emu::fiber_sp[first]);
+        }
+        int done = 0;
+        for (int t = 0; t < threads; t++) {
+          if (emu::state[t] == emu::AT_BLOCK_BAR) emu::state[t] = emu::RUN;
+          else if (emu::state[t] == emu::DONE) done++;
+        }
+        if (done == threads) break;
+      }
+    }
+  active_kernel = nullptr;
+}
+#else
 // every block of the grid in turn, its threads at once
 static void run_grid(unsigned gx, unsigned gy, int threads, const std::function<void()>& kernel) {
   for (unsigned by = 0; by < gy; by++)
@@ -72,6 +185,7 @@ static void run_grid(unsigned gx, unsigned gy, int threads, const std::function<
       for (auto* w : warps) delete w;
     }
 }
+#endif
 
 static int fails = 0;
 static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
@@ -224,7 +338,7 @@ static void scores_case(std::mt19937_64& g, const Case& c, bool check_model) {
   fails += score_diff + pool_diff + token_diff;
 }
 
-// REV25 E8: a copied gather room versus direct own partials, including x/xout aliasing and a poisoned own slot.
+// Direct gather: a copied gather room versus direct own partials, including x/xout aliasing and a poisoned own slot.
 static void hc_post_own_case(std::mt19937_64& g) {
   constexpr int R = 3, D = 4096, S = 4, WORLD = 2, N = R * D;
   std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -258,7 +372,7 @@ static void hc_post_own_case(std::mt19937_64& g) {
     });
     const int plain_diff = std::memcmp(copied.data(), direct.data(), copied.size() * 2) != 0;
     const int alias_diff = std::memcmp(alias_a.data(), alias_b.data(), alias_a.size() * 2) != 0;
-    printf("REV25 E8 hc_post rank %d: copied/direct %d, aliased %d (own gather slot poisoned)\n", me, plain_diff, alias_diff);
+    printf("GLM direct hc_post rank %d: copied/direct %d, aliased %d (own gather slot poisoned)\n", me, plain_diff, alias_diff);
     fails += plain_diff + alias_diff;
   }
 }
@@ -297,11 +411,38 @@ static void fill(std::mt19937_64& g, float* row, int np, int limit, Kind kind) {
     }
 }
 
+static void nan_scores_case() {
+  constexpr int heads = 32, pools = 64, D = 128;
+  const int pos = 255;
+  std::vector<__nv_bfloat16> q(heads * D, __float2bfloat16_rn(1.0f));
+  std::vector<__nv_bfloat16> w(heads, __float2bfloat16_rn(1.0f));
+  std::vector<__nv_bfloat16> keys(pools * D, __float2bfloat16_rn(1.0f));
+  for (float value : {1.0f, -1.0f, 0.0f, -0.0f, std::numeric_limits<float>::quiet_NaN()}) {
+    q[0] = __float2bfloat16_rn(value);
+    std::vector<float> original(pools), corrected(pools);
+    for (bool on : {false, true}) {
+      auto kernel = on ? tf_glm_index_scores_nan : tf_glm_index_scores;
+      auto& out = on ? corrected : original;
+      run_grid(1, 1, 256, [&] {
+        kernel(q.data(), w.data(), heads, keys.data(), out.data(), &pos, 1, pools, 1,
+               1.0f, 1.0f, heads, 1, nullptr, 0, 4, 0, nullptr);
+      });
+    }
+    for (int pool = 0; pool < pools; pool++) {
+      const float want = model_score(q, w, heads, &keys[pool * D], 0, heads, 1.0f, 1.0f);
+      fails += bits(original[pool]) != bits(want);
+      fails += std::isnan(value) ? !std::isnan(corrected[pool]) : bits(original[pool]) != bits(corrected[pool]);
+    }
+  }
+  printf("NaN score opt-in: default matches legacy; finite bits match; enabled keeps NaN\n");
+}
+
 int main(int argc, char** argv) {
-  const bool rev25 = argc == 2 && std::strcmp(argv[1], "--rev25") == 0;
-  if (argc != (rev25 ? 2 : 1)) return 2;
+  const bool direct_gather = argc == 2 && std::strcmp(argv[1], "--rev25") == 0;
+  if (argc != (direct_gather ? 2 : 1)) return 2;
+  nan_scores_case();
   std::mt19937_64 g(0x101);
-  if (rev25) {
+  if (direct_gather) {
     for (const Case& c : {Case{3000, 24, 1024, 16, 32, true}, Case{12000, 8, 4096, 3, 32, false},
                           Case{32767, 8, 8192, 4, 32, true}, Case{3000, 9, 4096, 4, 32, true, 1, 64},
                           Case{32767, 8, 8192, 4, 32, true, 1, 64}})
@@ -316,7 +457,7 @@ int main(int argc, char** argv) {
       scores_case(g, c, true);
   }
   hc_post_own_case(g);
-  if (rev25) {
+  if (direct_gather) {
     printf("%s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails != 0;
   }

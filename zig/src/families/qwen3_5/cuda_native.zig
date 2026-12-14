@@ -13,6 +13,7 @@ const pick = @import("cuda_pick.zig").pick;
 const Draft = @import("cuda_draft.zig").Draft;
 const cuda_rope = @import("cuda_rope.zig");
 const prefill = @import("cuda_prefill.zig");
+const keep = @import("cuda_keep.zig");
 const readout = @import("cuda_readout.zig");
 pub const Readout = readout.Readout;
 pub const readout_piece_rows = readout.piece_rows;
@@ -27,16 +28,18 @@ const prefix_mod = @import("cuda_prefix.zig");
 const kv_pool = @import("core").kv_pool;
 const be = lanes.backend;
 const plan = @import("cuda_native_plan.zig");
+const ring_mod = @import("cuda_ring.zig");
 pub const round_timing = @import("cuda_round_timing.zig");
 pub const vision = @import("cuda_vision.zig");
 pub const slide = @import("cuda_slide.zig");
 pub const linked = slide.linked;
 pub const model_type = "qwen3_5";
-/// MLX's 4-bit tables, EXL3; ModelOpt's MIXED_PRECISION (nvidia/Qwen3.8-27B-NVFP4) and single-format NVFP4.
-pub const formats: []const []const u8 = &.{ "mlx-q4g64", "exl3", "modelopt-mixed", "modelopt-nvfp4" };
+/// MLX's 4-bit tables, EXL3, TFQ3; ModelOpt's MIXED_PRECISION (nvidia/Qwen3.8-27B-NVFP4) and single-format NVFP4.
+pub const formats: []const []const u8 = &.{ "mlx-q4g64", "exl3", "tfq3", "tfq5", "modelopt-mixed", "modelopt-nvfp4" };
 pub const default_context: i64 = 32768;
 /// A plain BF16 checkpoint's preflight counts its text tensors, not the tower and MTP in its shards.
 pub const textWeightBytes = @import("cuda_bf16_bytes.zig").textWeightBytes;
+pub const adapterWeightBytes = @import("looped_memory.zig").familyBytes;
 pub const visionBytes = @import("cuda_bf16_bytes.zig").visionBytes;
 /// BF16 serves decisions with a joint head, chat with a tower and no head (cuda_decide.chat); text-only is refused.
 pub const decision_formats: []const []const u8 = &.{"bf16"};
@@ -60,6 +63,7 @@ pub const snap_reuses = @import("cuda_spares.zig").reuses;
 pub const snap_host = true;
 pub const snap_lookahead: u32 = 0;
 pub const snap_grid: u32 = E.grid_rows;
+pub const raw_tail_switch = "TF_QWEN35_CUDA_TAIL";
 /// Nanoseconds a reply's background warm pass waits for the next request before its first chunk.
 pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
 /// Keep a warm pass's end only where a resume can use it.
@@ -76,8 +80,8 @@ pub const requestStartsOn = starts.on;
 pub const explains_open = true;
 /// The server's reading of the room left now; null if unreadable.
 pub const Room = @import("cuda_mtp.zig").Room;
-/// `room` and `drafter` size an EXL3 checkpoint's load: its embedding rows go to host memory when the card is short.
-pub const Options = struct { context: usize, drafts: bool, mtp_drafts: ?u32 = null, segments: usize = 1, slide: bool = false, vision: ?vision.Limits = null, kv8: bool = false, prompt_int8: bool = false, precision: ?enum { full } = null, rope_yarn: ?f64 = null, room: ?Room = null, drafter: ?[]const u8 = null, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551 };
+/// `room`, speculative mode and embedding residency size EXL3/ModelOpt loads before weights are allocated.
+pub const Options = struct { context: usize, drafts: bool, mtp_drafts: ?u32 = null, segments: usize = 1, slide: bool = false, vision: ?vision.Limits = null, kv8: bool = false, prompt_int8: bool = false, precision: ?enum { full } = null, embedding_residency: @import("cuda_host_embed.zig").Residency = .auto, embedding_residency_explicit: bool = false, rope_yarn: ?f64 = null, room: ?Room = null, drafter: ?[]const u8 = null, bound: ?*const @import("core").checkpoint_identity.Bound = null, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, loops: ?u32 = null, variant: ?[]const u8 = null, loop_adapter: ?[]const u8 = null, stage: ?ring_mod.Ask = null };
 /// The window --context may ask for: the config's, or the YaRN window its block or --rope-yarn makes.
 pub const contextCeiling = plan.contextCeiling;
 
@@ -116,32 +120,8 @@ pub const Loaded = struct {
 
 pub const cacheBytes = plan.cacheBytes;
 pub const cacheBytesWithTaps = plan.cacheBytesWithTaps;
-/// The pool's layout with a drafter (`extra` bytes a stream): DFlash2's ring and taps in the run, the rest fixed.
-pub fn pagedLayout(p: *anyopaque, extra: u64) ?kv_pool.Layout {
-    const l: *Lanes = @ptrCast(@alignCast(p));
-    if (l.page_tokens == 0) return null;
-    const ring = l.ringBytes();
-    const in_run = ring + if (l.draft != null) l.e.tapBytes() else 0; // DFlash2 counts the target's taps as its own
-    l.extra = @intCast(extra -| in_run);
-    return pages_mod.layout(l.e, l.capacity, l.page_tokens, ring, l.extra);
-}
-
-/// The pool beside the first stream's window (engine_paged: for it too): `streams` more lanes and `pages` pages.
-pub fn attach(p: *anyopaque, streams: u32, pages: usize) !void {
-    const l: *Lanes = @ptrCast(@alignCast(p));
-    const ring = l.ringBytes();
-    // TF_QWEN_KV_SHARE and TF_QWEN_KV_PAGES_ALL: every stream on pages, a lane each (PAGES_ALL: no window reserved)
-    l.paged_only = (l.engine_paged or l.share_snaps > 0) and (streams > 0 or l.engine_paged);
-    const pool_lanes = if (l.paged_only) streams + 1 else streams;
-    l.pages = try pages_mod.Pages.init(l.gpa, l.e, pages_mod.layout(l.e, l.capacity, l.page_tokens, ring, l.extra), l.capacity, ring, pool_lanes, pages);
-    if (pool_lanes > 0) {
-        if (l.draft) |d| d.ring_of = .{ .ctx = l, .ring = Lanes.ringOf, .all = l.engine_paged };
-        if (l.mtp) |m| m.ring_of = .{ .ctx = l, .area = Lanes.ringOf, .all = l.engine_paged };
-    }
-    if (l.share_snaps > 0 and streams > 0) l.prefix = try prefix_mod.Prefix.init(l.gpa, l.e, l.pages.?, l.share_snaps);
-    if (l.prefix != null and prefix_mod.fewSnapshots(l.share_snaps, streams + 1)) std.log.warn("TF_QWEN_KV_SHARE={d} keeps under 4 recurrent-state snapshots a stream at --parallel {d}: live streams evict each other's before a resume; set it to {d} or more", .{ l.share_snaps, streams + 1, 4 * (streams + 1) });
-}
-
+pub const pagedLayout = @import("cuda_native_pool.zig").pagedLayout;
+pub const attach = @import("cuda_native_pool.zig").attach;
 pub const kvHostRefusal = kv_host_mod.refusal;
 /// Host bytes are absent before any geometry or cap read when the switch is unset.
 pub fn kvHostRoom(p: *anyopaque) !u64 {
@@ -160,9 +140,14 @@ pub fn ledgerPool(p: *anyopaque) ?*@import("core").kv_pool.Pool {
     return if (@as(*Lanes, @ptrCast(@alignCast(p))).pages) |pg| &pg.pool else null;
 }
 
-pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o_in: Options) !Loaded {
+    var o = o_in;
+    const looped = try @import("cuda_looped.zig").admit(&o);
     const clef = try decide.check(gpa, io, dir, .{ .drafter = o.drafter != null, .slide = o.slide, .vision = o.vision != null, .kv8 = o.kv8, .prompt_int8 = o.prompt_int8 });
-    var loaded = try openLanes(gpa, io, ctx, dir, kernels, o);
+    var asked = o;
+    if (asked.stage) |*st| st.readout = clef; // a ring refuses the joint head before anything loads
+    var loaded = try openLanes(gpa, io, ctx, dir, kernels, asked);
+    if (looped) @import("cuda_looped.zig").plain(&loaded.facts);
     if (!clef) return loaded;
     errdefer loaded.deinit(loaded.ctx);
     if (loaded.layout != null) return error.QwenJointPages;
@@ -177,12 +162,12 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     loaded.readouts = j.readout().info;
     return loaded;
 }
-
 /// `open` without the decision-only refusals: the runners open a BF16 backbone with a test readout through it.
 pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
     if (kernels != null) return error.QwenHasNoCapturedKernels;
     if (o.slide and o.kv8) return error.UnsupportedLearningFormat;
     try @import("cuda_sm110_open.zig").check(gpa, io, ctx, o);
+    try @import("cuda_sm70_open.zig").check(gpa, io, ctx, dir, o);
     const page_tokens = try pages_mod.paging();
     const engine_paged = page_tokens > 0 and pages_mod.pagedOnly();
     const page_test = try cache_mod.pageTest();
@@ -194,8 +179,14 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
     // shared save marks are page edges and become cold-pass cuts independent of the compute chunk grid
     if (share_snaps > 0 and page_tokens == 0) return error.QwenShareNeedsPages;
     if (kv_host_mod.onHost() and share_snaps == 0) std.log.warn("TF_QWEN_KV_HOST pins the KV pages in host memory; the prompt cache would pin more beside them: set --prompt-cache-gib to bound it", .{});
-    const e = try E.Engine.init(gpa, io, ctx, dir, o.kv8, fitOf(o), o.context);
+    const attribution = try round_timing.install(gpa, io, ctx.d);
+    errdefer if (attribution) |x| x.deinit();
+    var ring_start: ring_mod.Start = .{ .gpa = gpa, .io = io, .ctx = ctx, .dir = dir, .kv8 = o.kv8, .fit = fitOf(o), .lanes = if (o.stage) |s| s.lanes else 0, .context = @intCast(o.context), .loops = o.loops, .variant = o.variant, .bound = o.bound };
+    if (o.stage) |ask| try ring_start.lead(ask); // TF_STAGE_*: each refusal by name, then rank 0's layers and the ring
+    const e = ring_start.e orelse try E.Engine.initFull(gpa, io, ctx, dir, o.kv8, fitOf(o), o.context, null, o.loops, o.variant, o.bound, o.loop_adapter);
+    e.rollback_capable = o.slide;
     errdefer e.deinit();
+    errdefer if (ring_start.ring) |r| r.deinit(gpa);
     if (o.rope_yarn) |f| { // --rope-yarn over the downloaded config: its table, and the window it allows
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -203,21 +194,24 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
         e.g.context = r.ceiling;
         try @import("cuda_rope_table.zig").set(e, r.rope);
     }
+    if (attribution) |x| try x.bind(e, ctx, dir, try @import("cuda_round_identity.zig").read(gpa, io, dir));
     if (o.prompt_int8) {
         try e.int8.enable(e); // --prompt-precision int8: prompt projections quantize their inputs
         try e.warmPromptInt8(); // allocate the optional INT8 workspace before admission
     }
     if (e.g.vocab != c.vocab) return error.UnsupportedQwenVocab; // draw.zig's masks are sized by the 2B's vocabulary
     if (o.slide) _ = try @import("cuda_learn_shape.zig").from(e.g);
-    // --vision: the checkpoint's tower, its weights and one call's scratch loaded beside the model's
-    const v: ?*vision.Vision = if (o.vision) |lim| try vision.Vision.open(gpa, io, ctx.d, e.stream, dir, e.g.hidden, lim) else null;
+    if (o.vision != null and e.exlr8 != null and e.exlr8.?.reader.plan.dims.text_only) return error.MissingVisionWeights;
+    const vision_dir = if (e.g.exlr8) try std.fs.path.join(gpa, &.{ dir, "dense" }) else dir;
+    defer if (e.g.exlr8) gpa.free(vision_dir);
+    const v: ?*vision.Vision = if (o.vision) |lim| try vision.Vision.openWithWeights(gpa, io, ctx.d, e.stream, dir, vision_dir, e.g.hidden, lim) else null;
     errdefer if (v) |x| x.deinit();
-    const timing_on = round_timing.Trace.enabled();
-    const trace = try round_timing.Trace.create(gpa, timing_on and e.g.hidden == 5120 and e.g.layers == 64 and e.g.experts == 0);
-    errdefer if (trace) |x| gpa.destroy(x);
+    const timing = try round_timing.configure(gpa, e.g, attribution);
+    errdefer if (timing.trace) |x| gpa.destroy(x);
     const l = try gpa.create(Lanes);
-    l.* = .{ .gpa = gpa, .io = io, .e = e, .capacity = o.context, .mtp_drafts = o.mtp_drafts, .page_tokens = page_tokens, .engine_paged = engine_paged, .page_test = page_test, .share_snaps = share_snaps, .cost_context = ctx, .room = o.room, .startup = e.startup, .vision = v, .target = undefined, .timing_on = timing_on, .trace = trace };
-    l.target = .{ .e = e, .caches = &l.caches, .seen = &l.seen, .device = try ctx.attribute(.integrated) != 0 };
+    l.* = .{ .gpa = gpa, .io = io, .e = e, .capacity = o.context, .mtp_drafts = o.mtp_drafts, .page_tokens = page_tokens, .engine_paged = engine_paged, .page_test = page_test, .share_snaps = share_snaps, .cost_context = ctx, .room = o.room, .startup = e.startup, .vision = v, .target = undefined, .timing_on = timing.on, .trace = timing.trace, .ring = ring_start.ring };
+    try @import("cuda_lane_startup.zig").open(l, ctx);
+    errdefer gpa.destroy(l);
     return .{
         .learns = if (o.slide) e else null,
         .learn_bytes = if (o.slide) @import("cuda_train.zig").memory(try @import("cuda_learn_shape.zig").from(e.g)) + e.streamBytes(o.context) else 0,
@@ -226,6 +220,7 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
         .rows = @intCast(e.window_rows),
         .prompt_rows = @intCast(e.scratch_rows),
         .stream_bytes = try cacheBytes(e, o.context, page_test),
+        .free_streams = if (l.ring) |r| ring_mod.slots(r) else 0, // a ring's slots are allocated now
         .ctx = l,
         .deinit = release,
         .reserve = reserve,
@@ -239,11 +234,9 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
     };
 }
 
-/// What an EXL3 load must leave room for: one stream at the asked window, and the drafter that loads beside it.
-fn fitOf(o: Options) ?@import("cuda_host_embed.zig").Fit {
-    const r = o.room orelse return null;
-    const room = r.read(r.ctx) orelse return null;
-    return .{ .room = room, .context = o.context, .drafter = if (o.drafts) o.drafter else null, .prompt_int8 = o.prompt_int8 };
+/// What the embedding planner knows before loading: current room, speculative mode, and requested residency.
+fn fitOf(o: Options) @import("cuda_host_embed.zig").Fit {
+    return @import("cuda_host_embed.zig").fromRoom(o.room, o.context, o.drafts, o.drafter, o.mtp_drafts, o.embedding_residency, o.embedding_residency_explicit, o.prompt_int8);
 }
 pub fn learnModel(p: *anyopaque, dir: []const u8) slide.Model {
     const l: *Lanes = @ptrCast(@alignCast(p));
@@ -253,9 +246,9 @@ pub fn learnModel(p: *anyopaque, dir: []const u8) slide.Model {
 /// A checkpoint's facts: the dense 27B also copies from the root (a drafter raises its copy match, draft.copyMatch).
 pub const modelFacts = plan.modelFacts;
 pub const laneFacts = plan.laneFacts;
-
 fn reserve(p: *anyopaque, streams: u32) anyerror!void {
     const l: *Lanes = @ptrCast(@alignCast(p));
+    if (l.ring) |r| return ring_mod.reserve(l, r, streams);
     try reservation.target(E.Cache, E.Part, l, streams); // with a pool: the first window, the shapes on its lanes
 }
 const drafter_open = @import("cuda_drafter_open.zig");
@@ -263,6 +256,10 @@ pub const Opened = drafter_open.Opened;
 pub const openDrafter = drafter_open.openDrafter;
 pub const finishDrafterOpen = drafter_open.finishDrafterOpen;
 pub const explain = @import("cuda_native_explain.zig").explain;
+/// HTTP threads' readiness: false once a stage ring is lost.
+pub fn healthy(p: *anyopaque) bool {
+    return ring_mod.healthy(@as(*Lanes, @ptrCast(@alignCast(p))));
+}
 fn release(p: *anyopaque) void {
     @as(*Lanes, @ptrCast(@alignCast(p))).deinit();
 }
@@ -313,6 +310,7 @@ pub const Lanes = struct {
     last_mtp_direct_expected: ?mtp_state.View = null,
     /// The readout readout streams fill (none: they are refused) and each one's state, from its first piece to release.
     readout: readout.Side = .{},
+    ring: ?*ring_mod.Ring = null, // TF_STAGE_*: rank 0 of a stage ring, every forward through its Lead
 
     fn deinit(self: *Lanes) void {
         self.readout.deinit(self.gpa, self.e); // drained and closed before any cache a pending piece writes goes
@@ -331,12 +329,15 @@ pub const Lanes = struct {
         if (self.pages) |p| p.deinit();
         if (self.vision) |v| v.deinit();
         self.target.spares.deinit(); // after the host closed the prompt cache, the last to give buffers back
+        if (self.ring) |r| r.deinit(self.gpa); // its slots' caches, then the followers stopped
         self.e.deinit();
-        if (self.trace) |x| self.gpa.destroy(x);
+        @import("cuda_prefill_trace.zig").close();
+        if (self.trace) |x| x.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
     fn drop(self: *Lanes, cache: *E.Cache) void {
+        keep.vacate(self.e, cache, 0); // the states whose rows are only in this cache reach the host first
         if (cache.owner != null) {
             cuda.completion.drain(self.e.d, self.e.stream, "recurrent cache disposal did not drain");
             E.recurrent.completed(self.e);
@@ -347,6 +348,7 @@ pub const Lanes = struct {
 
     /// A cache for a new stream: a pooled one reset, a pool lane with its pages, else one more window.
     pub fn take(self: *Lanes, prompt: usize, max_new: usize) !*E.Cache {
+        if (self.ring) |r| return ring_mod.open(r);
         if (!self.paged_only) if (self.pool.pop()) |cache| {
             try cache.reset(self.e);
             return cache;
@@ -365,6 +367,7 @@ pub const Lanes = struct {
             E.recurrent.release(cache);
             if (self.caches.count() == 0) E.recurrent.idle(self.e);
         }
+        if (self.ring) |r| return ring_mod.close(r, cache);
         self.pool.append(self.gpa, cache) catch self.drop(cache);
     }
 
@@ -381,8 +384,8 @@ pub const Lanes = struct {
         break :blk v;
     };
 
-    fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .round_observer = if (self.trace) |x| x.observer() else null, .first_before_draft = true, .penalties = true, .chunk_invariant = true, .vtable = if (self.readout.readout != null) &read_vtable else &text_vtable };
+    pub fn backend(self: *Lanes) be.Backend {
+        return @import("cuda_prefill_trace.zig").wrapBackend(Lanes, .{ .ptr = self, .round_observer = if (self.trace) |x| x.observer() else null, .first_before_draft = true, .penalties = true, .chunk_invariant = true, .vtable = if (self.readout.readout != null) &read_vtable else &text_vtable });
     }
 
     /// Readout streams from now on fill through `r` (one rank; before the first stream): the backend to hand on.
@@ -407,7 +410,7 @@ pub const Lanes = struct {
     }
 
     /// The ring in the run of the lane `stream`'s cache holds; null: its cache is a reserved window's.
-    fn ringOf(ptr: *anyopaque, stream: *lanes.Stream) ?u64 {
+    pub fn ringOf(ptr: *anyopaque, stream: *lanes.Stream) ?u64 {
         const self = cast(ptr);
         const cache = self.caches.get(stream) orelse return null;
         return cache.drafter_ring;
@@ -465,15 +468,13 @@ pub const Lanes = struct {
             try self.e.penalties.window(self.gpa, stream, cache.len, token);
             try self.e.penalties.row(self.gpa, 0, stream.penalties, &.{});
         }
-        try self.e.forward(&.{.{ .cache = cache, .rows = 1, .undo = self.e.learning != null }}, &.{token}, .{ .draws = &.{pick(stream.sampling, position)} });
+        try ring_mod.forward(self, cache, 1, @as(?*const E.Images, null), self.e.learning != null, &.{token}, .{ .draws = &.{pick(stream.sampling, position)} });
         cache.last = null;
+        if (self.ring) |r| try ring_mod.keptRows(r, cache, 1);
         return self.e.tokens[0];
     }
 
-    fn readFn(_: *anyopaque, handle: u64) !u32 {
-        if (handle >= c.vocab) return error.InvalidQwenToken;
-        return @intCast(handle);
-    }
+    const readFn = @import("cuda_pick.zig").read;
 
     /// Each window (a pending token and drafts) checked, then as many as fit a forward; a tree's rows keyed by depth.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
@@ -497,6 +498,7 @@ pub const Lanes = struct {
                 if (p != cache.len + depth[r] + 1) return error.InvalidQwenPosition;
             }
         }
+        if (self.ring) |r| return ring_mod.verify(self, r, windows, out);
         var at: usize = 0;
         while (at < windows.len) {
             var parts: [E.max_segs]E.Part = undefined;
@@ -532,26 +534,25 @@ pub const Lanes = struct {
                 @memcpy(o.drafts, w.tokens);
                 row += w.rows();
             }
+            // the segment's acceptance on the GPU tree round: its Results decide what conclude() commits
+            if (self.e.round) |*r| try r.accept(self.e, windows[at..][0..n], out[at..][0..n]);
             at += n;
         }
     }
 
     /// The accepted path of each window (a chain's prefix or a tree's branch): the state as that chain leaves it.
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
-        const self = cast(ptr);
-        const t0 = std.Io.Clock.awake.now(self.io);
-        defer @import("cuda_draft.zig").timing("keep", self.io, t0);
-        for (windows, paths) |w, path| {
-            const cache = try self.cacheOf(w.stream);
-            if (cache.last == null) continue; // already kept: nothing to roll back
-            try cache.keep(self.e, path);
-        }
+        try keepOn(cast(ptr), windows, paths);
+    }
+
+    /// The lanes' keep, a ring's checks and counts inside it (cuda_ring_keep_test.zig drives it on a fake).
+    pub fn keepOn(self: anytype, windows: []const be.Window, paths: []const []const u32) !void {
+        try round_timing.keep(self, windows, paths);
     }
 
     fn draftFn(_: *anyopaque, requests: []const be.DraftRequest) !void {
         for (requests) |r| if (r.depth != 0) return error.QwenCheckpointHasNoDraftHead;
     }
-
     /// A drafter's tapped layers, before any stream's caches exist: each forward fills their rings after.
     fn prepareFeaturesFn(ptr: *anyopaque, taps: []const u32) !void {
         const self = cast(ptr);
@@ -588,13 +589,8 @@ pub const Lanes = struct {
         return seen;
     }
 };
-test "Qwen stepped prefill: cancel between host iterations retains only the last completed cut" {
-    try @import("cuda_prefill_test.zig").cancelled(Lanes, Lanes.backend);
-}
-test "Qwen stepped prefill: a cap (the flag's or fcfs's) cuts on the 128 grid in cold chunks; marks keep at cold cuts" {
-    try @import("cuda_prefill_test.zig").capped(Lanes, Lanes.backend);
-}
 test {
     _ = @import("cuda_admit_test.zig");
     _ = @import("cuda_mtp_budget.zig");
+    _ = @import("cuda_native_test.zig");
 }

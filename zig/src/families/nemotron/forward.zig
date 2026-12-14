@@ -80,8 +80,9 @@ pub const Forward = struct {
     pool: *st.Pool,
     geometry: usize = 0, // routed experts' (rows, simdgroups) variant: 0 generated, i: kernels.geometries[i - 1]
     members: usize = 0, // routed experts' member rows a pass (2 or 4: the shared-unpack kernels; 0: one at a time)
+    serial_attention: bool = false, // pre-M5 host verify chains use the one-row attention program
     round: ?layers.RoundArgs = null, // a GPU-side round's Mamba tables and routed rows, written on the GPU (one segment)
-    masks: ?*const Masks = null, // structured output's bits (segments with a mask_row)
+    masks: ?*Masks = null, // structured output's bits (segments with a mask_row)
     route: lesson_route.Route = .{}, // which rows carry the lessons (none set: no row does)
     untaught: bool = false, // the pocket leaves rows (the model as shipped): `segs`' untaught streams', else all
     segs: []const Seg = &.{}, // the pass's streams, as body() runs them
@@ -280,6 +281,59 @@ pub const Forward = struct {
         }
     }
 
+    /// Partial forward to `layer_sem`; residuals at `layer_lex` -> `tap_lex`, `layer_sem` -> `scratch.h` (bf16).
+    pub fn bodyPartial(
+        forward: Forward,
+        e: *Enc,
+        segs: []const Seg,
+        ids: Buffer,
+        ids_off: usize,
+        layer_lex: usize,
+        layer_sem: usize,
+        tap_lex: Buffer,
+    ) void {
+        var self = forward;
+        self.segs = segs;
+        self.untaught = true;
+        const c = self.c;
+        const s = self.s;
+        const d = c.hidden;
+        var rows: usize = 0;
+        for (segs) |g| rows += g.rows;
+        std.debug.assert(rows >= 1 and rows <= s.rows);
+        std.debug.assert(layer_lex < layer_sem and layer_sem < c.layers);
+        self.embed(e, rows, ids, ids_off, s.h);
+        self.rms(e, rows, s.h, 0, d, self.w.norms[0], s.x, 0, d);
+        self.xsumHidden(e, s.x, 0, s.xs, rows);
+        const t = layers.Tables.of(segs);
+        var mamba: usize = 0;
+        var attention: usize = 0;
+        for (0..layer_sem + 1) |i| {
+            const next = if (i + 1 < c.layers) self.w.norms[i + 1] else self.w.norm_f;
+            switch (self.w.layers[i]) {
+                .mamba => |m| {
+                    layers.mamba(self, e, m, mamba, &t, rows);
+                    self.norm(e, s.delta, next, rows, c.eps);
+                    mamba += 1;
+                },
+                .moe => |m| if (c.bolt) bolt.moe(self, e, m, next, rows, c.eps) else layers.moe(self, e, m, next, rows, c.eps),
+                .attention => |a| {
+                    var kvs: [st.max_rows]layers.Kvs = undefined;
+                    for (segs, 0..) |g, j| kvs[j] = .{ .kv = g.cache.kv[attention], .len = g.cache.len, .rows = g.rows, .tree = false, .deepest = 0, .gpu = null, .gpu_tree = null, .layer = attention };
+                    layers.attention(self, e, a, kvs[0..segs.len], rows);
+                    self.norm(e, s.delta, next, rows, c.eps);
+                    attention += 1;
+                },
+            }
+            if (i == layer_lex) {
+                e.pipe(self.k.get("tf_copy_u32"));
+                e.buf(s.h, 0, 0);
+                e.buf(tap_lex, 0, 1);
+                e.run(.{ (rows * d) / 2, 1, 1 }, .{ 256, 1, 1 });
+            }
+        }
+    }
+
     /// The head and draws over each segment's last row (`.last`) or all rows, tokens consecutive from `out_off`.
     pub fn draw(self: Forward, e: *Enc, segs: []const Seg, head: Head, out: Buffer, out_off: usize) void {
         const s = self.s;
@@ -291,7 +345,7 @@ pub const Forward = struct {
                 .none => {},
                 .last => {
                     const off = (at + g.rows - 1) * d * 2;
-                    if (self.w.head_dense) |hd| self.denseHead(e, hd, off, 1) else {
+                    if (self.w.head_dense) |hd| self.denseHeadRow(e, hd, off, 0, g.mask_row) else {
                         self.xsumHidden(e, s.x, off, s.hx, 1);
                         self.coop(e, "head", self.w.head, s.x, off, s.hx, s.logits, 1);
                     }
@@ -304,7 +358,7 @@ pub const Forward = struct {
             at += g.rows;
         }
         if (head != .all) return;
-        if (self.w.head_dense) |hd| self.denseHead(e, hd, 0, at) else self.coop(e, "head", self.w.head, s.x, 0, s.xs, s.logits, at);
+        if (self.w.head_dense) |hd| self.denseHead(e, hd, segs, at) else self.coop(e, "head", self.w.head, s.x, 0, s.xs, s.logits, at);
         at = 0;
         for (segs) |g| {
             if (g.mask_row) |r| self.masks.?.encode(e, s.logits, at * self.c.vocab * 2, self.c.vocab, r, g.rows);
@@ -430,8 +484,37 @@ pub const Forward = struct {
     }
 
     /// logits = x . lm_head^T for a full-precision bf16 LM head (Bolt keeps lm_head unquantized).
-    fn denseHead(self: Forward, e: *Enc, hd: wts.Dense, x_off: usize, rows: usize) void {
-        bolt.gemv(self, e, hd, self.s.x, x_off, self.s.logits, rows);
+    fn denseHead(self: Forward, e: *Enc, hd: wts.Dense, segs: []const Seg, rows: usize) void {
+        if (self.masks) |m| if (m.legal != null) {
+            var begin: usize = 0;
+            var row_at: usize = 0;
+            for (segs) |g| {
+                for (0..g.rows) |i| {
+                    defer row_at += 1;
+                    const mask_row = if (g.mask_row) |r| r + i else continue;
+                    const count = m.legalCount(mask_row);
+                    if (count == 0) continue;
+                    self.denseHeadRange(e, hd, begin, row_at);
+                    bolt.headSubset(self, e, hd, row_at * hd.k * 2, row_at * hd.n * 2, mask_row, count);
+                    begin = row_at + 1;
+                }
+            }
+            return self.denseHeadRange(e, hd, begin, rows);
+        };
+        bolt.gemv(self, e, hd, self.s.x, 0, self.s.logits, rows);
+    }
+
+    fn denseHeadRange(self: Forward, e: *Enc, hd: wts.Dense, begin: usize, end: usize) void {
+        if (begin == end) return;
+        bolt.gemvAt(self, e, hd, self.s.x, begin * hd.k * 2, self.s.logits, begin * hd.n * 2, end - begin);
+    }
+
+    fn denseHeadRow(self: Forward, e: *Enc, hd: wts.Dense, x_off: usize, y_off: usize, mask_row: ?usize) void {
+        if (mask_row) |r| {
+            const count = self.masks.?.legalCount(r);
+            if (count != 0) return bolt.headSubset(self, e, hd, x_off, y_off, r, count);
+        }
+        bolt.gemvAt(self, e, hd, self.s.x, x_off, self.s.logits, y_off, 1);
     }
 
     /// Hands the stage just written to the test tool's tap, if any (nothing is encoded without one).

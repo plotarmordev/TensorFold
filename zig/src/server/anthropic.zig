@@ -49,14 +49,20 @@ fn sendError(conn: *Conn, a: Allocator, message: []const u8, status: u16) void {
 /// Rendered like the chat route renders, without generating: the prompt's token count.
 fn countTokens(srv: *Server, cx: *Cx, chat: Value, client_thinking: bool) errors.Refused!usize {
     const thinking = try fields.thinkingFields(cx, chat, srv.effort_levels);
-    const on = thinking.enable orelse srv.config.enable_thinking;
+    const prefill = chat.get("continue_final_message") != null; // a prefill counts the prompt that continues it
+    const on = thinking.enable orelse (srv.config.enable_thinking and !prefill); // as chat.prepare decides it
     cx.clear_thinking = thinking.clear;
     cx.named_effort = fields.namedEffort(thinking.effort, srv.effort_levels); // as the chat route sets it
+    // the fields the chat route renders with (openai.zig's plan): never the body's tool_choice
+    const rendered = try openai.copiedFields(cx, chat);
+    if (chat.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try rendered.put(cx.a, "hidden_tools", h);
+    cx.template_fields = .{ .object = rendered };
     const tools = try tool_specs.active(cx, chat.get("tools"), chat.get("tool_choice"));
     const normalized = try messages_mod.normalizeWith(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.media());
     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, chat.get("tools"), srv.text.deferred_native);
     const explicit_off = client_thinking and !(thinking.enable orelse true);
-    const ids_ = prompt.renderRequest(srv, cx, msgs, tools, on, srv.effortFor(thinking.effort), true, explicit_off) catch |e| switch (e) {
+    const effort = srv.effortFor(thinking.effort);
+    const ids_ = (if (prefill) @import("prefill.zig").ids(srv, cx, msgs, tools, on, effort) else prompt.renderRequest(srv, cx, msgs, tools, on, effort, true, explicit_off)) catch |e| switch (e) {
         error.Refused => return cx.other(cx.message),
         else => |x| return x,
     };
@@ -67,7 +73,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     const count = std.mem.endsWith(u8, auth.routePath(conn.path), "/count_tokens");
     var cx: Cx = .{ .a = a };
     const prepared = blk: {
-        const raw = switch (http_body.read(conn, a, http_body.limit) catch return) {
+        const raw = switch (http_body.read(conn, a, srv.requestBodyLimit(http_body.limit)) catch return) {
             .ok => |b| b,
             .refused => |m| return sendError(conn, a, m, 400),
         };

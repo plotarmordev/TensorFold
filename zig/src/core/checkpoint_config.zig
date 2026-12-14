@@ -28,6 +28,17 @@ pub fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const
     return bytes;
 }
 
+/// The model_type we dispatch on: transformers' qwen4_moe classes are its qwen4_exp ones renamed, same weight names.
+pub fn canonicalModelType(model_type: []const u8) []const u8 {
+    const renamed = [_][2][]const u8{
+        .{ "qwen4_moe", "qwen4_exp" },
+        .{ "qwen4_moe_text", "qwen4_exp_text" },
+        .{ "qwen4_moe_vision", "qwen4_exp_vision" },
+    };
+    for (renamed) |pair| if (std.mem.eql(u8, model_type, pair[0])) return pair[1];
+    return model_type;
+}
+
 /// Metadata callers that intentionally have an optional label still use the same file path and bound.
 pub fn optional(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]u8 {
     var problem: []const u8 = "";
@@ -43,10 +54,14 @@ fn failed(a: std.mem.Allocator, problem: *[]const u8, size: ?u64, cause: anyerro
     return cause;
 }
 
-/// The engine family a config's `model_type` is served by. Qwen 4's expected Flash MoE tag (`qwen4_moe`, after
-/// Qwen3.5's `qwen3_5_moe`) is the Flash Next architecture, so it shares `qwen4_exp`'s Metal engine, flags and memory plan.
-pub fn servedType(model_type: []const u8) []const u8 {
-    return if (std.mem.eql(u8, model_type, "qwen4_moe")) "qwen4_exp" else model_type;
+test "qwen4_moe: the official names map to qwen4_exp's and every other model_type passes through unchanged" {
+    try std.testing.expectEqualStrings("qwen4_exp", canonicalModelType("qwen4_moe"));
+    try std.testing.expectEqualStrings("qwen4_exp_text", canonicalModelType("qwen4_moe_text"));
+    try std.testing.expectEqualStrings("qwen4_exp_vision", canonicalModelType("qwen4_moe_vision"));
+    const kept = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen3_5_moe" };
+    for (kept ++ [_][]const u8{ "qwen4_moe_draft", "Qwen4_moe", "" }) |t| {
+        try std.testing.expectEqual(t.ptr, canonicalModelType(t).ptr);
+    }
 }
 
 test "issue 934: the shared config bound includes exactly 64 MiB" {
@@ -63,17 +78,4 @@ test "issue 934: the shared config bound includes exactly 64 MiB" {
     const bytes = (try read(a, std.testing.io, dir, &problem)).?;
     try std.testing.expectEqual(limit, bytes.len);
     try std.testing.expectEqualStrings("", problem);
-}
-
-test "Qwen 4's Flash MoE tier is served by the Flash Next family; other tags pass through" {
-    try std.testing.expectEqualStrings("qwen4_exp", servedType("qwen4_moe"));
-    for ([_][]const u8{ "qwen4_exp", "qwen4", "qwen4_text", "qwen3_5_moe" }) |t| try std.testing.expectEqualStrings(t, servedType(t));
-}
-
-/// `dir` ships `name` (Woof's int8 checkpoint has no config.json; its weights file is the marker).
-pub fn hasFile(io: std.Io, dir: []const u8, name: []const u8) bool {
-    var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return false;
-    defer d.close(io);
-    d.access(io, name, .{}) catch return false;
-    return true;
 }

@@ -106,6 +106,24 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(row["token_sha"], "a" * 12)
                 self.assertEqual(len(row["output_sha256"]), 64)
 
+    def test_openai_stream_retains_distinct_native_prefill_evidence(self):
+        runtime = {"token_sha": "a" * 12, "token_sha256": "a" * 64, "prefill_seconds": 1.25,
+                   "time_to_first_token": 1.5, "prefill_widths": [6, 2]}
+        row = self.stream(bench_openai, counts=usage(), runtime=runtime)
+        self.assertEqual(row["prefill_seconds"], 1.25)
+        self.assertEqual(row["time_to_first_token"], 1.5)
+        self.assertEqual(row["prefill_widths"], [6, 2])
+        self.assertNotEqual(row["ttft_s"], row["time_to_first_token"])
+
+    def test_malformed_native_runtime_cannot_crash_or_supply_prefill_evidence(self):
+        row = self.stream(bench_openai, counts=usage(), runtime="not-an-object")
+        self.assertTrue(row["complete"])
+        self.assertEqual(row["cache_state"], "cold")
+        self.assertIsNone(row["token_sha"])
+        self.assertIsNone(row["token_sha256"])
+        for field in ["prefill_seconds", "time_to_first_token", "prefill_widths"]:
+            self.assertIsNone(row[field])
+
     def test_missing_usage_and_empty_replies_are_unmeasured(self):
         for module in [bench_openai, bench_concurrent]:
             row = self.stream(module, counts=None, chunks=[])
@@ -153,6 +171,35 @@ class ClientTests(unittest.TestCase):
         cells = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertTrue(all(cell["alone"]["equal"] == 0 and cell["alone"]["failed"] == 1 for cell in cells))
         self.assertTrue(all(cell["serial"]["equal"] == 0 and cell["serial"]["failed"] == 1 for cell in cells))
+
+    def test_serial_evidence_counts_distinct_references_at_each_level(self):
+        def reply(request, **kwargs):
+            if request.data is None:
+                return io.BytesIO(b'{"data":[]}')
+            body = json.loads(request.data)
+            second = body["seed"] == 1235
+            plain = body.get("draft") is False
+            digest = "b" if second and plain else "a"
+            counters = {"accepted": int(second and not plain), "drafted": int(second and not plain)}
+            chunks = [{"choices": [{"text": "reply"}], "speculative": counters}]
+            return response(usage(), chunks=chunks, runtime={"token_sha256": digest * 64})
+
+        argv = ["bench_concurrent.py", "http://localhost", "fixture", "--levels", "2,1", "--reps", "1",
+                "--temperatures", "1,0", "--seed", "1234", "--serial"]
+        with patch.object(sys, "argv", argv), patch.object(bench_concurrent.urllib.request, "urlopen", side_effect=reply):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bench_concurrent.main()
+        cells = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(len(cells), 8)
+        for cell in cells:
+            with self.subTest(prompt=cell["prompt"], streams=cell["streams"], temperature=cell["temperature"]):
+                if cell["temperature"] and cell["streams"] == 2:
+                    self.assertEqual(cell["serial"], {"equal": 1, "unequal": 1, "failed": 0,
+                                                      "accepted": 1, "plain_drafted": 0})
+                else:
+                    self.assertEqual(cell["serial"], {"equal": 1, "unequal": 0, "failed": 0,
+                                                      "accepted": 0, "plain_drafted": 0,
+                                                      "vacuous": "the drafted runs accepted no draft"})
 
     def test_concurrent_report_retains_full_pairs_and_real_http_intervals(self):
         with tempfile.TemporaryDirectory() as tmp:

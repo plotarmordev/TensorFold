@@ -8,17 +8,17 @@ const lane = @import("core").lane_projection;
 const row_gpu = @import("core").row_projection;
 const widths = @import("widths.zig");
 const Width = widths.Width;
+const Exl3Run = if (@hasDecl(@import("core"), "exl3_projection")) @import("exl3.zig").Exl3Run else void;
 const Ref = projection.Ref;
 const Linear = projection.Linear;
 pub const Tensor = cp.Tensor;
-
 pub const Gdn = struct { qkv: Linear, zba: Linear, out: Linear, conv: Tensor, a_log: Tensor, dt: Tensor, norm: Tensor };
 pub const Attention = struct { q: Linear, kv: Linear, out: Linear, q_norm: Tensor, k_norm: Tensor };
 /// The routed block: the router (experts, shared gate, zero rows), the stacked experts, the shared expert's matrices.
 pub const Moe = struct { router: row_gpu.Weights, gate: row_gpu.Experts, up: row_gpu.Experts, down: row_gpu.Experts, shared_gate: row_gpu.Weights, shared_up: row_gpu.Weights, shared_down: row_gpu.Weights };
 /// With experts, `gu` and `down` are the shared expert's.
 pub const Layer = struct { norm: Tensor, post_norm: Tensor, gu: Linear, down: Linear, moe: ?Moe = null, mixer: union(@import("config.zig").Kind) { linear: Gdn, attention: Attention } };
-/// The MTP draft head (the 27B's `mtp-4bit.safetensors`, or Ornith's bf16 release via mtp_load); norms hold 1 + w.
+/// The 27B's MTP draft head (`mtp-4bit.safetensors` beside the checkpoint); its norms hold 1 + w, as the 35B's do.
 pub const Mtp = struct { norm_embed: Tensor, norm_hidden: Tensor, fc: Linear, layer: Layer, norm: Tensor };
 
 /// The draft head's file, beside the checkpoint's shards (as CUDA's 35B loader names it).
@@ -30,6 +30,7 @@ pub const Weights = struct {
     physical_layers: []Layer = &.{},
     embed: projection.Triple,
     embed_bf16: ?Tensor = null,
+    exlr8: bool = false,
     norm: Tensor,
     head: Linear,
     /// The draft head, once loadMtp read it; embed and head stay the target's.
@@ -37,7 +38,10 @@ pub const Weights = struct {
     owned: std.ArrayList(mtl.Buffer) = .empty,
     runs: std.ArrayList([]projection.Run) = .empty,
     sn_runs: std.ArrayList([]@import("loop.zig").SnRun) = .empty,
+    exl3_runs: std.ArrayList([]Exl3Run) = .empty,
     mhc: []@import("loop.zig").MhcLayer = &.{},
+    /// A stage's own layers [first, end); the others are `unowned` and hold no tensors. Null for the whole model.
+    stage: ?[2]usize = null,
 
     pub fn deinit(w: *Weights) void {
         for (w.owned.items) |b| b.deinit();
@@ -46,20 +50,28 @@ pub const Weights = struct {
         w.runs.deinit(w.allocator);
         for (w.sn_runs.items) |r| w.allocator.free(r);
         w.sn_runs.deinit(w.allocator);
+        for (w.exl3_runs.items) |r| w.allocator.free(r);
+        w.exl3_runs.deinit(w.allocator);
         if (w.mhc.len > 0) w.allocator.free(w.mhc);
         if (w.physical_layers.len > 0) w.allocator.free(w.physical_layers);
         w.allocator.free(w.layers);
     }
 
-    /// Whether every MLP projection is 4-bit g64 in one matrix (the Neural Engine share's format).
+    /// The layers with tensors: a stage's own, or every layer.
+    pub fn mine(w: *const Weights) []const Layer {
+        const o = w.stage orelse return w.layers;
+        return w.layers[o[0]..o[1]];
+    }
+
+    /// Whether every MLP projection this rank holds is 4-bit g64 in one matrix (the Neural Engine share's format).
     pub fn uniformMlp(w: *const Weights) bool {
-        for (w.layers) |l| for ([_]Linear{ l.gu, l.down }) |p| if (!uniform(p)) return false;
+        for (w.mine()) |l| for ([_]Linear{ l.gu, l.down }) |p| if (!uniform(p)) return false;
         return true;
     }
 };
 
 fn uniform(p: Linear) bool {
-    return p.sn == null and p.bits == 4 and p.group == 64 and p.runs.len == 0;
+    return p.exlr8 == null and p.sn == null and p.exl3 == null and p.bits == 4 and p.group == 64 and p.runs.len == 0;
 }
 
 /// Modules the graph reads only through repacked copies: their tensors stay in the files until load stages them.
@@ -76,7 +88,7 @@ pub fn repacked(name: []const u8, _: usize) bool {
     return false;
 }
 
-const Builder = struct {
+pub const Builder = struct {
     allocator: std.mem.Allocator,
     device: mtl.Device,
     checkpoint: *const cp.Checkpoint,
@@ -171,7 +183,7 @@ const Builder = struct {
     }
 
     /// Parts at their widths and K windows, all staged before any is viewed: the stage is one reused buffer.
-    fn linear(b: Builder, parts: []const Part, k: usize) !Linear {
+    pub fn linear(b: Builder, parts: []const Part, k: usize) !Linear {
         var arena = std.heap.ArenaAllocator.init(b.allocator);
         defer arena.deinit();
         if (parts.len > 3) return error.BadProjectionShape;
@@ -265,6 +277,7 @@ const Builder = struct {
             first += run.linear.n;
         }
         var fused = runs[0].linear;
+        fused.bytes = false;
         fused.n = first;
         fused.gn = 0;
         for (runs) |run| fused.gn += run.linear.gn;
@@ -380,10 +393,16 @@ fn decayLog(t: Tensor, shape: []const usize) !Tensor {
     return checked(t, if (t.dtype == .f32) .f32 else .bf16, shape);
 }
 
-/// Graph from `checkpoint`; each Linear is staged, repacked, dropped. `s` is the rank's share, `local` from `global`.
-pub fn load(allocator: std.mem.Allocator, device: mtl.Device, checkpoint: *const cp.Checkpoint, s: *const cfg.Shard, ws: *const widths.Widths) !Weights {
+/// Graph from `checkpoint`, each Linear staged, repacked, dropped; `s` the rank's share; `owned_layers` a stage's only.
+pub fn load(allocator: std.mem.Allocator, device: mtl.Device, checkpoint: *const cp.Checkpoint, s: *const cfg.Shard, ws: *const widths.Widths, owned_layers: ?[2]usize) !Weights {
     const c = s.local;
     if (c.looped) return @import("loop.zig").loadWeights(allocator, device, checkpoint, c, ws);
+    if (c.exl3) {
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) {
+            return @import("exl3.zig").loadWeights(allocator, device, checkpoint, s);
+        }
+        return error.UnqualifiedQwenFormat;
+    }
     const g = s.global;
     const prefix: []const u8 = if (checkpoint.has("language_model.model.embed_tokens.weight")) "language_model." else if (checkpoint.has("model.embed_tokens.weight")) "" else return error.MissingTextNamespace;
     if (checkpoint.has("language_model.model.embed_tokens.weight") and checkpoint.has("model.embed_tokens.weight")) return error.AmbiguousTextNamespace;
@@ -402,20 +421,23 @@ pub fn load(allocator: std.mem.Allocator, device: mtl.Device, checkpoint: *const
     var stage = cp.Stage{ .device = device };
     defer stage.deinit();
     const b = Builder{ .allocator = allocator, .device = device, .checkpoint = checkpoint, .prefix = prefix, .owned = &owned, .stage = &stage, .runs = &runs, .widths = ws };
-    for (layers, 0..) |*l, i| l.* = try b.layer(s, i);
+    for (layers, 0..) |*l, i| l.* = if (owned_layers) |o| (if (i >= o[0] and i < o[1]) try b.layer(s, i) else unowned(c.kind(i))) else try b.layer(s, i);
     const embed = try b.quant("model.embed_tokens", g.vocab, g.hidden, ws.embed);
     const norm = try b.tensor("model.norm.weight", .bf16, &.{c.hidden});
     const stored_head = try std.mem.concat(allocator, u8, &.{ prefix, "lm_head.weight" });
     defer allocator.free(stored_head);
     // a tied head repacks the embedding's bytes into its own lane buffers; the embedding keeps its file layout
     const head_module = try @import("tied_head.zig").module(g.tied_head, checkpoint.has(stored_head));
-    const head = try b.linear(&.{.{ .module = head_module, .n = g.vocab, .w = ws.head, .span = s.vocabRows() }}, g.hidden);
-    if (device.tensorUnits()) try laneOrder(allocator, device, layers, head);
-    return .{ .allocator = allocator, .layers = layers, .embed = embed, .norm = norm, .head = head, .owned = owned, .runs = runs };
+    var head = try b.linear(&.{.{ .module = head_module, .n = g.vocab, .w = ws.head, .span = s.vocabRows() }}, g.hidden);
+    const mine = if (owned_layers) |o| layers[o[0]..o[1]] else layers;
+    if (device.tensorUnits()) {
+        if (try qkLayout(allocator, device)) markPlain(mine, &head);
+        try laneOrder(allocator, device, mine, head);
+    }
+    return .{ .allocator = allocator, .layers = layers, .embed = embed, .norm = norm, .head = head, .owned = owned, .runs = runs, .stage = owned_layers };
 }
 
-/// The draft head from `checkpoint`, whose `mtp.*` tensors were added with `repacked` deferral (or staged by mtp_load);
-/// one rank, 4-bit g64.
+/// The draft head from `checkpoint` (`mtp.*` with `repacked` deferral); one rank, 4-bit g64 but the routed gates.
 pub fn loadMtp(w: *Weights, device: mtl.Device, checkpoint: *const cp.Checkpoint, s: *const cfg.Shard) !void {
     if (s.ranks != 1) return error.MtpNeedsOneRank;
     if (s.global.tied_head) return error.MtpNeedsUntiedHead;
@@ -426,56 +448,127 @@ pub fn loadMtp(w: *Weights, device: mtl.Device, checkpoint: *const cp.Checkpoint
     const ws: widths.Widths = .{ .allocator = w.allocator, .layers = &.{}, .embed = widths.uniform, .head = widths.uniform };
     const b = Builder{ .allocator = w.allocator, .device = device, .checkpoint = checkpoint, .prefix = prefix, .owned = &w.owned, .stage = &stage, .runs = &w.runs, .widths = &ws };
     const four: [widths.members]widths.Width = @splat(widths.uniform);
+    var head_widths = four;
+    if (c.moe()) { // the router and shared-expert gate at the width their own tensors declare, one for both
+        const rw = try headRouted(b, c);
+        head_widths[@backingInt(widths.Member.router)] = rw;
+        head_widths[@backingInt(widths.Member.shared_gate)] = rw;
+    }
     const head: Mtp = .{
         .norm_embed = try b.tensor("mtp.pre_fc_norm_embedding.weight", .bf16, &.{c.hidden}),
         .norm_hidden = try b.tensor("mtp.pre_fc_norm_hidden.weight", .bf16, &.{c.hidden}),
         // the input is [norm_embed(embed(token)), norm_hidden(hidden)]: embedding first, as the file's fc was trained
         .fc = try b.linear(&.{.{ .module = "mtp.fc", .n = c.hidden, .w = widths.uniform }}, 2 * c.hidden),
-        .layer = try b.block(s, "mtp.layers.0.", .attention, four),
+        .layer = try b.block(s, "mtp.layers.0.", .attention, head_widths),
         .norm = try b.tensor("mtp.norm.weight", .bf16, &.{c.hidden}),
     };
     if (device.tensorUnits()) {
         var jobs: std.ArrayList(lane.Order) = .empty;
         defer jobs.deinit(w.allocator);
-        try regJobs(w.allocator, &jobs, head.fc);
-        try layerJobs(w.allocator, &jobs, head.layer);
+        const t = head.layer.mixer.attention;
+        for ([_]Linear{ head.fc, t.q, t.kv, t.out, head.layer.gu, head.layer.down }) |p| try regJobs(w.allocator, &jobs, p);
         try lane.regOrder(device, jobs.items);
     }
     w.mtp = head;
+}
+
+/// Whether 4-bit g64 matrices stay in weight_layout for qk: a GPU that builds qk, unless TF_Q27_QK=0.
+pub fn qkLayout(allocator: std.mem.Allocator, device: mtl.Device) !bool {
+    if (!try @import("sys").environment.read(bool, "TF_Q27_QK", true)) return false;
+    if (lane.qk.available(allocator, device)) return true;
+    std.log.info("qwen27: this GPU's runtime compiler does not build qk; projections take tf_lane_reg", .{});
+    return false;
+}
+
+/// qk reads 4-bit g64 matrices as `projection.prepare` leaves them, so they skip the reorder and keep no copy.
+fn markPlain(layers: []Layer, head: *Linear) void {
+    for (layers) |*l| {
+        switch (l.mixer) {
+            .linear => |*g| for ([_]*Linear{ &g.qkv, &g.zba, &g.out }) |p| plainOne(p),
+            .attention => |*t| for ([_]*Linear{ &t.q, &t.kv, &t.out }) |p| plainOne(p),
+        }
+        plainOne(&l.gu);
+        plainOne(&l.down);
+    }
+    plainOne(head);
+}
+
+/// Mixed stacks keep their members in reg order: quantRuns takes them a row a launch on the lane kernels.
+fn plainOne(p: *Linear) void {
+    if (p.runs.len == 0 and p.raw == null and p.bits == 4 and p.group == 64 and p.n % 32 == 0) p.plain = true;
+}
+
+/// The head's router and shared-expert gate width, read from their tensors' shapes (mtp_widths.zig), refused unequal.
+fn headRouted(b: Builder, c: cfg.Config) !widths.Width {
+    const mw = @import("mtp_widths.zig");
+    var got: [2]mw.Width = undefined;
+    for ([_]widths.Member{ .router, .shared_gate }, &got) |m, *w| {
+        var t: [2]Tensor = undefined;
+        for ([_][]const u8{ ".weight", ".scales" }, &t) |suffix, *x| {
+            const name = try std.mem.concat(b.allocator, u8, &.{ "mtp.layers.0.", widths.leaf(c, m), suffix });
+            defer b.allocator.free(name);
+            x.* = try b.get(name);
+        }
+        w.* = try mw.declared(c.hidden, t[0].shape[0..t[0].rank], t[1].shape[0..t[1].rank]);
+    }
+    const r = try mw.routed(got[0], got[1], &widths.routed_bits, widths.routed_group);
+    return .{ .bits = r.bits, .group = r.group };
+}
+
+/// Another stage's layer: no tensors, only the kind its mixer's caches and keeps are counted by.
+fn unowned(kind: @import("config.zig").Kind) Layer {
+    return .{ .norm = undefined, .post_norm = undefined, .gu = undefined, .down = undefined, .mixer = switch (kind) {
+        .linear => .{ .linear = undefined },
+        .attention => .{ .attention = undefined },
+    } };
 }
 
 /// Tensor-unit projections leave load in lane_projection.reg_layout, the order quant_gpu's reg kernel reads.
 pub fn laneOrder(a: std.mem.Allocator, device: mtl.Device, layers: []const Layer, head: Linear) !void {
     var jobs: std.ArrayList(lane.Order) = .empty;
     defer jobs.deinit(a);
-    for (layers) |l| try layerJobs(a, &jobs, l);
+    for (layers) |l| {
+        const list = switch (l.mixer) {
+            .linear => |g| [_]Linear{ g.qkv, g.zba, g.out, l.gu, l.down },
+            .attention => |t| [_]Linear{ t.q, t.kv, t.out, l.gu, l.down },
+        };
+        for (list) |p| try regJobs(a, &jobs, p);
+    }
     try regJobs(a, &jobs, head);
-    try lane.regOrder(device, jobs.items);
+    if (jobs.items.len > 0) try lane.regOrder(device, jobs.items);
 }
 
-/// A layer's projections that take the reg kernel.
-fn layerJobs(a: std.mem.Allocator, jobs: *std.ArrayList(lane.Order), l: Layer) !void {
-    const list = switch (l.mixer) {
-        .linear => |g| [_]Linear{ g.qkv, g.zba, g.out, l.gu, l.down },
-        .attention => |t| [_]Linear{ t.q, t.kv, t.out, l.gu, l.down },
-    };
-    for (list) |p| try regJobs(a, jobs, p);
-}
-
-/// 4-, 5-, and 6-bit g64 matrices take the reg kernel; other widths keep lane_projection.weight_layout.
-fn regJobs(a: std.mem.Allocator, jobs: *std.ArrayList(lane.Order), p: Linear) std.mem.Allocator.Error!void {
+/// Packed 4/5/6-bit g64 matrices use reg order; byte codes keep their layout; 8-bit was prepared earlier.
+pub fn regJobs(a: std.mem.Allocator, jobs: *std.ArrayList(lane.Order), p: Linear) std.mem.Allocator.Error!void {
     for (p.runs) |r| try regJobs(a, jobs, r.linear);
     const reg_bits = p.bits == 4 or p.bits == 5 or p.bits == 6;
-    if (p.runs.len == 0 and reg_bits and p.group == 64 and p.n % 32 == 0) try jobs.append(a, .{ .w = .{ .buf = p.words.buffer, .off = p.words.offset }, .n = p.n, .k = p.k, .bits = p.bits });
+    if (p.runs.len == 0 and !p.bytes and !p.plain and reg_bits and p.group == 64 and p.n % 32 == 0) try jobs.append(a, .{ .w = .{ .buf = p.words.buffer, .off = p.words.offset }, .n = p.n, .k = p.k, .bits = p.bits });
 }
 
 /// A borrowed quantized tensor as the row kernels' matrix.
 fn weightsOf(t: projection.Triple, n: usize, k: usize) row_gpu.Weights {
     return .{ .w = t.weight.buffer, .w_off = t.weight.offset, .scales = t.scales.buffer, .s_off = t.scales.offset, .biases = t.biases.buffer, .b_off = t.biases.offset, .n = n, .k = k, .group = t.group, .bits = t.bits };
 }
-
+pub const FullHead = @import("gpu_weights_full_head.zig").FullHead;
+pub const fullHead = @import("gpu_weights_full_head.zig").fullHead;
 pub fn ref(t: Tensor) Ref {
     return .{ .buffer = t.buffer, .offset = t.offset };
+}
+
+test "a stage's uniform MLP check reads only its own layers" {
+    const four: Linear = .{ .words = undefined, .pairs = undefined, .n = 64, .k = 64, .tile = 1, .slices = 1 };
+    var eight = four;
+    eight.bits = 8;
+    var layers = [_]Layer{ unowned(.linear), unowned(.attention) };
+    layers[0].gu = four;
+    layers[0].down = four;
+    layers[1].gu = eight;
+    layers[1].down = eight;
+    var w: Weights = .{ .allocator = std.testing.allocator, .layers = &layers, .embed = undefined, .norm = undefined, .head = undefined, .stage = .{ 0, 1 } };
+    try std.testing.expectEqual(@as(usize, 1), w.mine().len);
+    try std.testing.expect(w.uniformMlp());
+    w.stage = null;
+    try std.testing.expect(!w.uniformMlp());
 }
 
 test "repacked names the modules the graph reads only through owned copies" {

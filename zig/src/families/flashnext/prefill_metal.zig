@@ -7,6 +7,7 @@ const Session = @import("session.zig").Session;
 const fill = @import("prefill.zig");
 const segments = @import("../../core/segments.zig");
 const slots = @import("slots.zig");
+const marks = @import("marks.zig");
 const snap = @import("snapshot.zig");
 const sample = @import("batch_sample.zig");
 
@@ -18,6 +19,8 @@ const Images = struct {
 pub fn begin(b: anytype, stream: *lanes.Stream, preferred: ?usize) !fill.State {
     const prompt = stream.prompt();
     if (prompt.len == 0) return error.EmptyPrompt;
+    if (!fz.Model.inVocab(prompt) or !fz.Model.inVocab(stream.think_close)) return error.TokenOutsideVocabulary;
+    if (stream.recall) |reader| try reader.checkVocabulary(fz.VOCAB);
     if (b.by.contains(stream)) return error.PromptAlreadyStarted;
     const i = preferred orelse try b.slotFor(prompt.len, stream.max_new);
     if (b.sessions[i].used) return error.NoFreeSlot;
@@ -85,16 +88,30 @@ pub fn chunk(b: anytype, stream: *lanes.Stream, i: usize, at: u32, n: u32) !void
     if (call.rows != n) return error.ChunkOutOfStep;
     std.debug.assert(call.parts == 1 or b.e.pr2 != b.e.pr);
     const ps = [2]*fz.Prompt{ b.e.pr, b.e.pr2 };
-    s.first = try fz.Prompt.chunkN(ps[0..call.parts], &s.m, b.gpa, prompt[at..end]);
+    var inside: [marks.MARKS]u32 = undefined; // the marks this call runs past, as call rows (b.taps; step bounds them)
+    var n_in: usize = 0;
+    if (b.taps) for (stream.reuse.marks) |mk| if (mk > at and mk < end and n_in < marks.MARKS) {
+        inside[n_in] = mk - at;
+        n_in += 1;
+    };
+    const hist0 = s.m.ple.hist; // the two tokens before the call: a passed mark's n-gram history follows from them
+    s.first = try fz.Prompt.chunkMarked(ps[0..call.parts], &s.m, b.gpa, prompt[at..end], inside[0..n_in]);
     if (end == prompt.len and stream.grammar != null) try b.grammar.keepFirst(b.gpa, i, b.sessions.len, s.m.t.logits);
     // Draw before head work can replace the final target row's logits.
     if (end == prompt.len) if (sample.active(stream.sampling)) |p| {
         s.first = try sample.first(b.e, &s.m, p, @intCast(prompt.len));
     };
+    const wide = s.m.r.shape.wide();
     for (ps[0..call.parts], 0..) |p, k| {
         const span = try fill.piece(at, n, call.parts, k, prompt.len);
-        try p.mtpKeys(&s.m, span.start, prompt[span.start + 1 ..][0..span.head_rows], p.last);
-        if (span.final) Session.copy(p.last.at((span.rows - 1) * fz.WIDE * 2), s.last, fz.WIDE * 2);
+        if (s.m.has_mtp) try p.mtpKeys(&s.m, span.start, prompt[span.start + 1 ..][0..span.head_rows], p.last);
+        if (span.final) Session.copy(p.last.at((span.rows - 1) * wide * 2), s.last, wide * 2);
+    }
+    for (inside[0..n_in], 0..) |row, j| { // each passed mark kept from its slot (snapshot.save reads e.passed)
+        const seg = marks.markSeg(ps[0..call.parts], n, row);
+        b.e.passed = .{ .at = at + row, .slot = j, .tail = .{ .b = seg.p.b.cin.b, .off = seg.p.b.cin.off + seg.row * wide * 2 }, .hist = marks.histAt(hist0, prompt, at, row) };
+        defer b.e.passed = null;
+        if (stream.reuse.hook) |hook| hook.at(hook.ptr, stream, at + row);
     }
 }
 
@@ -120,8 +137,10 @@ pub fn finish(b: anytype, stream: *lanes.Stream) !void {
     const s = &b.sessions[state.slot];
     if (s.m.pos != stream.prompt().len) return error.PromptIncomplete;
     if (s.m.state != 0 or s.m.state_row != 0) return error.PromptStateNotNormalized;
-    s.m.mtp.pos = stream.prompt().len - 1;
-    s.m.mtp.drafted = 0;
+    if (s.m.has_mtp) {
+        s.m.mtp.pos = stream.prompt().len - 1;
+        s.m.mtp.drafted = 0;
+    }
     const owner = state.owner;
     state.owner = null;
     dropImages(b, owner);

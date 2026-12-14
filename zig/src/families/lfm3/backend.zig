@@ -12,6 +12,8 @@ const be = lanes.backend;
 const prefill_control = @import("prefill_control.zig");
 const steps = @import("prefill_steps.zig");
 const image_rows = @import("image_rows.zig");
+const image_fill = @import("image_fill.zig");
+const repair = @import("range_repair.zig");
 pub const greedy = @import("greedy.zig");
 
 pub const Options = struct { capacity: usize, chunk: usize = 128, streams: u32 = 8 };
@@ -31,8 +33,9 @@ pub const Metal = struct {
     /// Streams whose prompt passes are in progress: each one's next row and its images, prepared once (#3021).
     fills: std.AutoHashMapUnmanaged(*lanes.Stream, Pass) = .empty,
 
-    /// A prompt pass in progress: the next chunk's first row, and the image rows prepared at its first call.
-    const Pass = struct { at: usize, images: ?image_rows.Images };
+    /// A prompt pass in progress: the next chunk's first row and the images it opened.
+    const Fill = image_fill.Fill(image_rows.Provider, image_rows.Images);
+    const Pass = struct { at: usize, fill: Fill };
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
         if (options.chunk == 0 or options.capacity == 0 or options.capacity > st.max_context or options.streams == 0)
@@ -41,6 +44,7 @@ pub const Metal = struct {
         errdefer gpa.destroy(out);
         out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = try st.Scratch.init(gpa, model.device, &model.config.layer_types, @max(options.chunk, st.batch_rows)) };
         errdefer out.scratch.deinit();
+        if (try repair.enabled()) try out.scratch.prepareRangeRepair();
         try @import("qualify.zig").check(model, &out.scratch);
         out.width = st.window_rows;
         out.timed = try out.time();
@@ -49,6 +53,10 @@ pub const Metal = struct {
 
     pub fn deinit(self: *Metal) void {
         mtl.resident.streams.set(self, null);
+        while (self.fills.count() > 0) {
+            var keys = self.fills.keyIterator();
+            self.closing(keys.next().?.*);
+        }
         var it = self.caches.valueIterator();
         while (it.next()) |cache| {
             cache.*.deinit();
@@ -126,9 +134,9 @@ pub const Metal = struct {
         const self = cast(ptr);
         const p = try self.opening(stream, true);
         errdefer self.drop(stream);
-        const r: Run = .{ .m = self, .cache = try self.cacheOf(stream), .images = p.images };
+        const r: Run = .{ .m = self, .cache = try self.cacheOf(stream), .fill = &p.fill };
         while (!try steps.step(r, stream, &p.at, self.options.chunk, true)) {}
-        _ = self.fills.remove(stream);
+        self.closing(stream);
         try prefill_control.finished(stream);
     }
 
@@ -136,11 +144,12 @@ pub const Metal = struct {
     const Run = struct {
         m: *Metal,
         cache: *st.Cache,
-        images: ?image_rows.Images,
+        fill: *Fill,
 
         pub fn run(r: Run, stream: *lanes.Stream, at: usize, end: usize) !void {
             const ids = stream.prompt();
-            try fwd.runWithImages(r.m.model, &r.m.scratch, &.{.{ .cache = r.cache, .rows = end - at }}, ids[at..end], false, .last, r.images);
+            const images = try r.fill.chunk(at, end);
+            try fwd.runWithImages(r.m.model, &r.m.scratch, &.{.{ .cache = r.cache, .rows = end - at }}, ids[at..end], false, .last, images);
         }
 
         pub fn keep(_: Run, stream: *lanes.Stream, at: u32) void {
@@ -172,14 +181,22 @@ pub const Metal = struct {
             stream.reuse_failed = at == 0;
         }
         prefill_control.completed(stream, at);
-        const images = if (self.images) |provider| try provider.prepare(provider.ctx, stream, at) else null;
-        try self.fills.put(self.gpa, stream, .{ .at = at, .images = images });
+        var fill: Fill = .{ .provider = self.images, .stream = stream };
+        try fill.begin(at);
+        errdefer fill.close();
+        try self.fills.put(self.gpa, stream, .{ .at = at, .fill = fill });
         return self.fills.getPtr(stream).?;
+    }
+
+    /// The pass is over: its fill and its images' projected rows go.
+    fn closing(self: *Metal, stream: *lanes.Stream) void {
+        var pass = self.fills.fetchRemove(stream) orelse return;
+        pass.value.fill.close();
     }
 
     /// A pass that failed: its fill and its cache go, as the whole pass's error left them.
     fn drop(self: *Metal, stream: *lanes.Stream) void {
-        _ = self.fills.remove(stream);
+        self.closing(stream);
         if (self.caches.fetchRemove(stream)) |entry| {
             entry.value.deinit();
             self.gpa.destroy(entry.value);
@@ -191,9 +208,9 @@ pub const Metal = struct {
         const self = cast(ptr);
         const p = self.fills.getPtr(stream) orelse try self.opening(stream, false);
         errdefer self.drop(stream);
-        const r: Run = .{ .m = self, .cache = try self.cacheOf(stream), .images = p.images };
+        const r: Run = .{ .m = self, .cache = try self.cacheOf(stream), .fill = &p.fill };
         const done = try steps.step(r, stream, &p.at, self.options.chunk, false);
-        if (done) _ = self.fills.remove(stream);
+        if (done) self.closing(stream);
         return done;
     }
 
@@ -226,6 +243,9 @@ pub const Metal = struct {
             .handle => |h| std.math.cast(u32, h) orelse return error.InvalidLfmToken,
         };
         try fwd.run(self.model, &self.scratch, &.{.{ .cache = cache, .rows = 1 }}, &.{token}, false, .all);
+        const best = self.scratch.best.slice(u32, 2);
+        const greedy_row = if (stream.sampling) |settings| settings.temperature <= 0 else true;
+        if (greedy_row and best[1] == 0) return best[0];
         return try draw(self.gpa, cache.logits.slice(u16, c.vocab), stream.sampling, position, &.{});
     }
 
@@ -256,11 +276,18 @@ pub const Metal = struct {
         }
         try fwd.run(self.model, &self.scratch, segments[0..windows.len], ids[0..total], true, .all);
         const logits = self.scratch.logits.slice(u16, total * c.vocab);
+        const best = self.scratch.best.slice(u32, 2 * total);
         var base: usize = 0;
         for (windows, out) |w, o| {
             if (o.sampled.len != w.rows() or o.drafts.len != w.tokens.len) return error.InvalidLfmOutputs;
             for (o.sampled, w.positions, 0..) |*t, p, r| {
                 const mask = if (w.masks.len > 0) w.masks[r * mask_words ..][0..mask_words] else &.{};
+                // A greedy row takes the GPU's pick (greedy.select's); a nonfinite row errors in draw.
+                const greedy_row = if (w.stream.sampling) |s| s.temperature <= 0 else true;
+                if (greedy_row and mask.len == 0 and best[2 * (base + r) + 1] == 0) {
+                    t.* = best[2 * (base + r)];
+                    continue;
+                }
                 t.* = try draw(self.gpa, logits[(base + r) * c.vocab ..][0..c.vocab], w.stream.sampling, p, mask);
             }
             @memcpy(o.drafts, w.tokens);
@@ -280,7 +307,7 @@ pub const Metal = struct {
 
     fn releaseFn(ptr: *anyopaque, stream: *lanes.Stream) void {
         const self = cast(ptr);
-        _ = self.fills.remove(stream); // a stream that leaves mid-pass
+        self.closing(stream); // a stream that leaves mid-pass
         if (self.caches.fetchRemove(stream)) |entry| {
             entry.value.deinit();
             self.gpa.destroy(entry.value);

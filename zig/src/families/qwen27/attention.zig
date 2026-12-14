@@ -22,7 +22,7 @@ pub const CachePtrs = extern struct { keys: u64, values: u64 };
 /// The paged kernels' read pointers (kernels/metal/qwen27/paged.zig): main's two and the stream's table and page size.
 pub const PagedPtrs = extern struct { keys: u64, values: u64, table: u64, page_bytes: u64 };
 /// The pack and append kernels' arguments (public for the kernel contract's io check).
-pub const PackArgs = extern struct { rows: u32, packed_rows: u32, heads: u32 = 24, kv_heads: u32 = 4, dim: u32 = 256, group: u32 = 6 };
+pub const PackArgs = extern struct { rows: u32, packed_rows: u32, heads: u32 = 24, kv_heads: u32 = 4, dim: u32 = 256, group: u32 = 6, value_stride: u32 = 0 };
 /// Keep's gather and scatter: rows kept, and the KV heads a staging row holds.
 const KeepArgs = extern struct { kept: u32, kv_heads: u32 };
 pub const PromptArgs = extern struct { start: i32, rows: i32, chunks: i32, rp: i32, key_stride: i32, value_stride: i32, scale2: f32, kv_heads: i32 };
@@ -63,26 +63,30 @@ pub const Binding = struct {
     pub fn get(b: *const Binding, field: BindingField) Ref {
         return .{ .buffer = b.buffers[@backingInt(field)] };
     }
-    pub fn upload(b: *Binding, plan: Plan, caches: []const Cache) !void {
+    pub const Staged = struct {
+        meta: @FieldType(Plan, "meta"),
+        cache_ptrs: [planning.max_streams]CachePtrs,
+        paged_ptrs: [planning.max_streams]PagedPtrs,
+        paged: bool,
+    };
+
+    /// Computes meta and cache tables and updates host state without overwriting live GPU buffers (for blit staging).
+    pub fn prepareStage(b: *Binding, plan: Plan, caches: []const Cache) !Staged {
         if (plan.rows > b.limits.rows or plan.streams > b.limits.streams or caches.len != plan.streams or !plan.geometry.sameShape(b.limits.geometry)) return error.AttentionLimits;
-        var meta = plan.meta;
-        var table: [planning.max_streams]CachePtrs = @splat(.{ .keys = 0, .values = 0 });
-        var paged: [planning.max_streams]PagedPtrs = @splat(.{ .keys = 0, .values = 0, .table = 0, .page_bytes = 0 });
-        const pages = caches.len > 0 and caches[0].pages != null;
+        var out: Staged = .{ .meta = plan.meta, .cache_ptrs = @splat(.{ .keys = 0, .values = 0 }), .paged_ptrs = @splat(.{ .keys = 0, .values = 0, .table = 0, .page_bytes = 0 }), .paged = caches.len > 0 and caches[0].pages != null };
         for (caches, 0..) |cache, i| {
             const at = 8 + i * 12;
-            const start: u32 = @intCast(meta[at + 4]);
-            const rows: u32 = @intCast(meta[at + 2]);
+            const start: u32 = @intCast(out.meta[at + 4]);
+            const rows: u32 = @intCast(out.meta[at + 2]);
             if (cache.capacity == 0 or cache.capacity > std.math.maxInt(i32) / b.limits.geometry.dim or @as(u64, start) + rows > cache.capacity) return error.AttentionCapacity;
-            if ((cache.pages != null) != pages) return error.AttentionMixedPages;
+            if ((cache.pages != null) != out.paged) return error.AttentionMixedPages;
             if (cache.pages) |p| {
-                // a page's head runs are [kv_heads][256][dim]: no stride, and no span past the table's pages
                 try spanAligned(p.table, pageCount(cache.capacity) * 4, 4);
                 if (cache.key_stride != 0 or cache.value_stride != 0 or p.page_bytes % 16 != 0) return error.AttentionCacheStride;
-                table[i] = .{ .keys = cache.keys.buffer.gpuAddress() + cache.keys.offset, .values = cache.values.buffer.gpuAddress() + cache.values.offset };
-                paged[i] = .{ .keys = table[i].keys, .values = table[i].values, .table = p.table.buffer.gpuAddress() + p.table.offset, .page_bytes = p.page_bytes };
-                meta[at + 7] = @intCast(cache.capacity * b.limits.geometry.dim);
-                meta[at + 8] = @intCast(cache.capacity * b.limits.geometry.dim);
+                out.cache_ptrs[i] = .{ .keys = cache.keys.buffer.gpuAddress() + cache.keys.offset, .values = cache.values.buffer.gpuAddress() + cache.values.offset };
+                out.paged_ptrs[i] = .{ .keys = out.cache_ptrs[i].keys, .values = out.cache_ptrs[i].values, .table = p.table.buffer.gpuAddress() + p.table.offset, .page_bytes = p.page_bytes };
+                out.meta[at + 7] = @intCast(cache.capacity * b.limits.geometry.dim);
+                out.meta[at + 8] = @intCast(cache.capacity * b.limits.geometry.dim);
                 continue;
             }
             const ks = if (cache.key_stride == 0) cache.capacity * b.limits.geometry.dim else cache.key_stride;
@@ -94,18 +98,23 @@ pub const Binding = struct {
             for (caches[0..i]) |prior| {
                 for ([_]bool{ true, false }) |key| for ([_]bool{ true, false }) |prior_key| try disjoint(if (key) cache.keys else cache.values, cacheBytes(cache, key, b.limits.geometry), if (prior_key) prior.keys else prior.values, cacheBytes(prior, prior_key, b.limits.geometry));
             }
-            table[i] = .{ .keys = cache.keys.buffer.gpuAddress() + cache.keys.offset, .values = cache.values.buffer.gpuAddress() + cache.values.offset };
-            meta[at + 7] = @intCast(ks);
-            meta[at + 8] = @intCast(vs);
+            out.cache_ptrs[i] = .{ .keys = cache.keys.buffer.gpuAddress() + cache.keys.offset, .values = cache.values.buffer.gpuAddress() + cache.values.offset };
+            out.meta[at + 7] = @intCast(ks);
+            out.meta[at + 8] = @intCast(vs);
         }
-        if (pages) @memcpy(b.get(.caches).buffer.slice(PagedPtrs, planning.max_streams), &paged) else @memcpy(b.get(.caches).buffer.slice(CachePtrs, planning.max_streams), &table);
-        @memcpy(b.get(.meta).buffer.slice(i32, meta.len), &meta);
         b.uploaded = fingerprint(plan);
         b.streams = plan.streams;
-        b.pointers = table;
-        b.paged = pages;
-        for (caches, 0..) |_, i| b.strides[i] = .{ @intCast(meta[8 + i * 12 + 7]), @intCast(meta[8 + i * 12 + 8]) };
+        b.pointers = out.cache_ptrs;
+        b.paged = out.paged;
+        for (caches, 0..) |_, i| b.strides[i] = .{ @intCast(out.meta[8 + i * 12 + 7]), @intCast(out.meta[8 + i * 12 + 8]) };
         b.kept = null;
+        return out;
+    }
+
+    pub fn upload(b: *Binding, plan: Plan, caches: []const Cache) !void {
+        const staged = try b.prepareStage(plan, caches);
+        if (staged.paged) @memcpy(b.get(.caches).buffer.slice(PagedPtrs, planning.max_streams), &staged.paged_ptrs) else @memcpy(b.get(.caches).buffer.slice(CachePtrs, planning.max_streams), &staged.cache_ptrs);
+        @memcpy(b.get(.meta).buffer.slice(i32, staged.meta.len), &staged.meta);
     }
     pub fn check(b: *const Binding, plan: Plan, caches: []const Cache) !void {
         const uploaded = b.uploaded orelse return error.AttentionNotUploaded;
@@ -202,43 +211,14 @@ pub fn validLimits(limits: Limits) !void {
     try limits.geometry.check();
     if (limits.rows == 0 or limits.rows > @import("gpu_frame.zig").max_rows or limits.streams == 0 or limits.streams > planning.max_streams or limits.keys == 0 or limits.keys > std.math.maxInt(i32) / limits.geometry.dim) return error.AttentionLimits;
 }
-fn span(r: Ref, bytes: usize) !void {
-    try spanAligned(r, bytes, 2);
-}
-fn spanAligned(r: Ref, bytes: usize, alignment: usize) !void {
-    if (r.offset > r.buffer.length() or bytes > r.buffer.length() - r.offset or r.offset % alignment != 0) return error.AttentionBuffer;
-}
-fn disjoint(a: Ref, an: usize, b: Ref, bn: usize) !void {
-    if (a.buffer.id == b.buffer.id and a.offset < b.offset + bn and b.offset < a.offset + an) return error.AttentionAlias;
-}
-pub fn fingerprint(plan: Plan) [32]u8 {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    // Preserve the canonical 27B's descriptor hash; any new numeric shape gets its own identity.
-    if (!plan.geometry.sameShape(.{})) {
-        const shape = [_]u32{ plan.geometry.heads, plan.geometry.kv_heads, plan.geometry.dim, plan.geometry.rotary };
-        hash.update(std.mem.sliceAsBytes(&shape));
-    }
-    hash.update(std.mem.asBytes(&plan.meta));
-    inline for (.{ plan.tile_stream, plan.q_rows, plan.nodes, plan.paths, plan.positions }) |values| hash.update(std.mem.sliceAsBytes(values));
-    if (plan.pairs > 0) hash.update(std.mem.sliceAsBytes(plan.mates)); // unpaired plans keep their hash
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    return digest;
-}
-pub fn cacheBytes(cache: Cache, key: bool, geometry: planning.Geometry) usize {
-    const requested = if (key) cache.key_stride else cache.value_stride;
-    const stride: usize = if (requested == 0) @as(usize, cache.capacity) * geometry.dim else requested;
-    return ((@as(usize, geometry.kv_heads) - 1) * stride + @as(usize, cache.capacity) * geometry.dim) * 2;
-}
-/// An operand outside `cache`'s rows; a paged cache's arena holds only pages, so an operand in it at all is an alias.
-fn apart(cache: Cache, geometry: planning.Geometry, operand: Ref, bytes: usize) !void {
-    if (cache.pages != null) {
-        if (operand.buffer.id == cache.keys.buffer.id or operand.buffer.id == cache.values.buffer.id) return error.AttentionAlias;
-        return;
-    }
-    try disjoint(cache.keys, cacheBytes(cache, true, geometry), operand, bytes);
-    try disjoint(cache.values, cacheBytes(cache, false, geometry), operand, bytes);
-}
+const span = @import("attention_views.zig").span;
+const spanAligned = @import("attention_views.zig").spanAligned;
+const disjoint = @import("attention_views.zig").disjoint;
+pub const fingerprint = @import("attention_views.zig").fingerprint;
+pub const cacheBytes = @import("attention_views.zig").cacheBytes;
+const keyStride = @import("attention_views.zig").keyStride;
+const keyBytes = @import("attention_views.zig").keyBytes;
+const apart = @import("attention_views.zig").apart;
 /// The caches' buffers, and a paged stream's table, resident for the pass's indirect reads.
 fn useCaches(e: mtl.ComputeEncoder, caches: []const Cache) void {
     for (caches) |cache| {
@@ -258,16 +238,17 @@ fn bind(e: mtl.ComputeEncoder, refs: anytype) void {
 }
 /// The prompt kernel's threads a group: eight simdgroups, both kernels (attention_prompt*.metal's SG = 8).
 const prompt_threads = 256;
-/// h_end and w_end above 0: an M-RoPE round, the h and w position planes `plane` rows past each other in `positions`.
-pub const Preprocess = struct { qg: Ref, key: Ref, q_gain: Ref, k_gain: Ref, norm_q: Ref, norm_k: Ref, query: Ref, rotated_key: Ref, positions: Ref, rows: u32, eps: f32, theta: f64, h_end: u32 = 0, w_end: u32 = 0, plane: u32 = 0, geometry: planning.Geometry = .{}, shift: bool = false, rope: @import("yarn.zig").Rope = .plain };
+/// M-RoPE planes are `plane` rows apart; explicit key pitches are strided, and loop-only K/V stays separate.
+pub const Preprocess = struct { qg: Ref, mixed: Ref, q_gain: Ref, k_gain: Ref, norm_q: Ref, norm_k: Ref, query: Ref, rotated_key: Ref, positions: Ref, rows: u32, eps: f32, theta: f64, h_end: u32 = 0, w_end: u32 = 0, plane: u32 = 0, geometry: planning.Geometry = .{}, key_row_stride: u32 = 0, shift: bool = false, rope: @import("yarn.zig").Rope = .plain, key: ?Ref = null, value: ?Ref = null };
 pub const Attention = struct {
     profiler: ?*profile.Trace = null,
     prefix: [32]mtl.Pipeline, // q27_attn_prefix_1 to _16, then q27_attn_prefix_masked_1 to _16
-    io: [11]mtl.Pipeline,
+    io: [14]mtl.Pipeline,
     prompt: ?[6]mtl.Pipeline, // promptPipelines: tensor ops on the M5, simdgroup matrices before it
     units: bool,
     /// Q27_JOIN's pack_b, tail and merges (attention_join.pipelines), taken for a plan with pairs (Plan.pair)
     join: ?[4]mtl.Pipeline = null,
+    myelin_open: ?@import("myelin_open.zig").Hook = null,
     pub fn init(device: mtl.Device, library: mtl.Library) !Attention {
         var p: [32]mtl.Pipeline = undefined;
         var pn: usize = 0;
@@ -278,10 +259,10 @@ pub const Attention = struct {
             pipe.* = try mtl.Pipeline.init(device, library, try std.fmt.bufPrint(&name, "q27_attn_prefix_{s}{d}", .{ kind, i % 16 + 1 }), false);
             pn += 1;
         }
-        var io: [11]mtl.Pipeline = undefined;
+        var io: [14]mtl.Pipeline = undefined;
         var n: usize = 0;
         errdefer for (io[0..n]) |pipe| pipe.deinit();
-        for ([_][]const u8{ "q27_attn_pack_a", "q27_attn_pack_b", "q27_attn_append", "q27_attn_tail", "q27_attn_merge", "q27_attn_gather", "q27_attn_scatter", "q27_head_norm", "q27_rope", "q27_gate", "q27_attn_merge_single" }, &io) |name, *pipe| {
+        for ([_][]const u8{ "q27_attn_pack_a", "q27_attn_pack_b", "q27_attn_append", "q27_attn_tail", "q27_attn_merge", "q27_attn_gather", "q27_attn_scatter", "q27_head_norm", "q27_rope", "q27_gate", "q27_attn_merge_single", "q27_qk_norm_rope", "q27_qk_cache_rope", "q27_attn_merge_single_sums" }, &io) |name, *pipe| {
             pipe.* = try mtl.Pipeline.init(device, library, name, false);
             n += 1;
         }
@@ -312,93 +293,102 @@ pub const Attention = struct {
         return out;
     }
     pub fn preprocess(a: *const Attention, input_encoder: mtl.ComputeEncoder, p: Preprocess) !void {
-        try p.geometry.check();
+        try @import("attention_prepare_views.zig").check(p);
         const g = p.geometry;
-        const q_bytes = @as(usize, p.rows) * g.heads * g.dim * 2;
-        const kv_bytes = @as(usize, p.rows) * g.kv_heads * g.dim * 2;
-        const gain_bytes = @as(usize, g.dim) * 2;
+        const key = p.key orelse p.mixed;
         var timing = profile.begin(a.profiler, input_encoder, .attention_prepare);
         errdefer timing.cancel();
         const e = timing.encoder;
-        if (p.rows == 0 or p.rows > @import("gpu_frame.zig").max_rows or !std.math.isFinite(p.eps) or p.eps <= 0 or !std.math.isFinite(p.theta) or p.theta <= 0) return error.TargetAttentionShape;
-        try span(p.qg, 2 * q_bytes);
-        try span(p.key, kv_bytes);
-        try span(p.q_gain, gain_bytes);
-        try span(p.k_gain, gain_bytes);
-        try span(p.norm_q, q_bytes);
-        try span(p.norm_k, kv_bytes);
-        try span(p.query, q_bytes);
-        try span(p.rotated_key, kv_bytes);
-        if ((p.h_end > 0 or p.w_end > 0) and p.plane < p.rows) return error.TargetAttentionShape;
-        const plane_rows: usize = if (p.h_end > 0 or p.w_end > 0) 2 * @as(usize, p.plane) + p.rows else p.rows;
-        try spanAligned(p.positions, plane_rows * 4, 4);
-        const outputs = [_]struct { ref: Ref, bytes: usize }{ .{ .ref = p.norm_q, .bytes = q_bytes }, .{ .ref = p.norm_k, .bytes = kv_bytes }, .{ .ref = p.query, .bytes = q_bytes }, .{ .ref = p.rotated_key, .bytes = kv_bytes } };
-        const inputs = [_]struct { ref: Ref, bytes: usize }{ .{ .ref = p.qg, .bytes = 2 * q_bytes }, .{ .ref = p.key, .bytes = kv_bytes }, .{ .ref = p.q_gain, .bytes = gain_bytes }, .{ .ref = p.k_gain, .bytes = gain_bytes }, .{ .ref = p.positions, .bytes = plane_rows * 4 } };
-        for (outputs, 0..) |dst, i| {
-            for (inputs) |src| try disjoint(dst.ref, dst.bytes, src.ref, src.bytes);
-            for (outputs[0..i]) |prior| try disjoint(dst.ref, dst.bytes, prior.ref, prior.bytes);
+        const legacy_prepare = p.key != null or p.shift or switch (p.rope) {
+            .plain => false,
+            .yarn => true,
+        };
+        if (legacy_prepare) {
+            e.setPipeline(a.io[7]);
+            bind(e, .{ p.qg, p.q_gain });
+            e.setValue(glue.Head{ .width = g.dim, .rows = p.rows * g.heads, .stride = 2 * g.dim, .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) }, 2);
+            e.setBuffer(p.norm_q.buffer, p.norm_q.offset, 3);
+            e.dispatchGroups(mtl.Size.of(p.rows * g.heads, 1, 1), mtl.Size.of(64, 1, 1));
+            e.setPipeline(a.io[7]);
+            bind(e, .{ key, p.k_gain });
+            e.setValue(if (p.key != null) glue.Head{ .width = g.dim, .rows = p.rows * g.kv_heads, .stride = g.dim, .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) } else glue.Head{ .width = g.dim, .rows = p.rows * g.kv_heads, .stride = g.dim, .heads = g.kv_heads, .row_stride = keyStride(p), .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) }, 2);
+            e.setBuffer(p.norm_k.buffer, p.norm_k.offset, 3);
+            e.dispatchGroups(mtl.Size.of(p.rows * g.kv_heads, 1, 1), mtl.Size.of(64, 1, 1));
+            e.barrier();
+            for ([_]struct { x: Ref, y: Ref, heads: u32 }{ .{ .x = p.norm_q, .y = p.query, .heads = g.heads }, .{ .x = p.norm_k, .y = p.rotated_key, .heads = g.kv_heads } }) |r| {
+                e.setPipeline(a.io[8]);
+                bind(e, .{ r.x, p.positions });
+                e.setValue(p.rope.apply(.{ .width = g.dim, .heads = r.heads, .rows = p.rows, .rotary = g.rotary, .activation = .bf16, .theta = @floatCast(p.theta), .h_end = p.h_end, .w_end = p.w_end, .plane = p.plane }), 2);
+                e.setBuffer(r.y.buffer, r.y.offset, 3);
+                e.dispatchThreads(mtl.Size.of(g.dim, r.heads, p.rows), mtl.Size.of(32, 1, 1));
+            }
+            e.barrier();
+        } else {
+            @import("attention_prepare.zig").encode(mtl.Size, e, a.io[11], p, false);
         }
-        e.setPipeline(a.io[7]);
-        bind(e, .{ p.qg, p.q_gain });
-        e.setValue(glue.Head{ .width = g.dim, .rows = p.rows * g.heads, .stride = 2 * g.dim, .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) }, 2);
-        e.setBuffer(p.norm_q.buffer, p.norm_q.offset, 3);
-        e.dispatchGroups(mtl.Size.of(p.rows * g.heads, 1, 1), mtl.Size.of(64, 1, 1));
-        e.setPipeline(a.io[7]);
-        bind(e, .{ p.key, p.k_gain });
-        e.setValue(glue.Head{ .width = g.dim, .rows = p.rows * g.kv_heads, .stride = g.dim, .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) }, 2);
-        e.setBuffer(p.norm_k.buffer, p.norm_k.offset, 3);
-        e.dispatchGroups(mtl.Size.of(p.rows * g.kv_heads, 1, 1), mtl.Size.of(64, 1, 1));
-        e.barrier();
-        for ([_]struct { x: Ref, y: Ref, heads: u32 }{ .{ .x = p.norm_q, .y = p.query, .heads = g.heads }, .{ .x = p.norm_k, .y = p.rotated_key, .heads = g.kv_heads } }) |r| {
-            e.setPipeline(a.io[8]);
-            bind(e, .{ r.x, p.positions });
-            e.setValue(p.rope.apply(.{ .width = g.dim, .heads = r.heads, .rows = p.rows, .rotary = g.rotary, .activation = .bf16, .theta = @floatCast(p.theta), .h_end = p.h_end, .w_end = p.w_end, .plane = p.plane }), 2);
-            e.setBuffer(r.y.buffer, r.y.offset, 3);
-            e.dispatchThreads(mtl.Size.of(g.dim, r.heads, p.rows), mtl.Size.of(32, 1, 1));
-        }
-        e.barrier();
         try timing.end();
     }
     /// The keys' half of `preprocess` and `encode`'s append: a pass whose rows reach only the cache.
-    pub fn keysOnly(a: *const Attention, input_encoder: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, p: Preprocess, v: Ref, caches: []const Cache) !void {
+    pub fn keysOnly(a: *const Attention, input_encoder: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, p: Preprocess, caches: []const Cache) !void {
         try plan.geometry.check();
         try p.geometry.check();
         const g = plan.geometry;
-        const pg = p.geometry; // preprocess's geometry, as attentionForward passes it
+        const pg = p.geometry;
+        if (p.key_row_stride != 0 or !g.sameShape(pg) or (p.key == null) != (p.value == null)) return error.TargetAttentionShape;
         const kv_bytes = @as(usize, p.rows) * g.kv_heads * g.dim * 2;
         if (p.rows != plan.rows or p.rows == 0 or p.rows > @import("gpu_frame.zig").max_rows or !std.math.isFinite(p.eps) or p.eps <= 0 or !std.math.isFinite(p.theta) or p.theta <= 0) return error.TargetAttentionShape;
         if ((p.h_end > 0 or p.w_end > 0) and p.plane < p.rows) return error.TargetAttentionShape;
         const plane_rows: usize = if (p.h_end > 0 or p.w_end > 0) 2 * @as(usize, p.plane) + p.rows else p.rows;
-        try span(p.key, kv_bytes);
+        const key = p.key orelse p.mixed;
+        const key_bytes = if (p.key != null) kv_bytes else keyBytes(p);
+        const v = p.value orelse Ref{ .buffer = p.mixed.buffer, .offset = p.mixed.offset + @as(usize, g.kv_heads) * g.dim * 2 };
+        try span(key, key_bytes);
         try span(p.k_gain, @as(usize, g.dim) * 2);
         try span(p.norm_k, kv_bytes);
         try span(p.rotated_key, kv_bytes);
         try span(v, kv_bytes);
         try spanAligned(p.positions, plane_rows * 4, 4);
-        for ([_]Ref{ p.norm_k, p.rotated_key }) |dst| for ([_]Ref{ p.key, v }) |src| try disjoint(dst, kv_bytes, src, kv_bytes);
+        for ([_]Ref{ p.norm_k, p.rotated_key }) |dst| {
+            try disjoint(dst, kv_bytes, key, key_bytes);
+            try disjoint(dst, kv_bytes, v, kv_bytes);
+            try disjoint(dst, kv_bytes, p.k_gain, @as(usize, g.dim) * 2);
+            try disjoint(dst, kv_bytes, p.positions, plane_rows * 4);
+        }
         try disjoint(p.norm_k, kv_bytes, p.rotated_key, kv_bytes);
         try scratch.check(plan);
         try binding.check(plan, caches);
-        for (caches) |cache| for ([_]Ref{ p.rotated_key, v }) |operand| try apart(cache, g, operand, kv_bytes);
+        for (caches) |cache| {
+            try apart(cache, g, p.rotated_key, kv_bytes);
+            try apart(cache, g, key, key_bytes);
+            if (p.value == null) try apart(cache, g, p.mixed, 2 * kv_bytes) else try apart(cache, g, v, kv_bytes);
+        }
         var timing = profile.begin(a.profiler, input_encoder, .attention_prepare);
         errdefer timing.cancel();
         const e = timing.encoder;
-        e.setPipeline(a.io[7]);
-        bind(e, .{ p.key, p.k_gain });
-        e.setValue(glue.Head{ .width = pg.dim, .rows = p.rows * pg.kv_heads, .stride = pg.dim, .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) }, 2);
-        e.setBuffer(p.norm_k.buffer, p.norm_k.offset, 3);
-        e.dispatchGroups(mtl.Size.of(p.rows * pg.kv_heads, 1, 1), mtl.Size.of(64, 1, 1));
-        e.barrier();
-        e.setPipeline(a.io[8]);
-        bind(e, .{ p.norm_k, p.positions });
-        e.setValue(p.rope.apply(.{ .width = pg.dim, .heads = pg.kv_heads, .rows = p.rows, .rotary = pg.rotary, .activation = .bf16, .theta = @floatCast(p.theta), .h_end = p.h_end, .w_end = p.w_end, .plane = p.plane }), 2);
-        e.setBuffer(p.rotated_key.buffer, p.rotated_key.offset, 3);
-        e.dispatchThreads(mtl.Size.of(pg.dim, pg.kv_heads, p.rows), mtl.Size.of(32, 1, 1));
-        e.barrier();
+        const legacy_prepare = p.key != null or p.shift or switch (p.rope) {
+            .plain => false,
+            .yarn => true,
+        };
+        if (legacy_prepare) {
+            e.setPipeline(a.io[7]);
+            bind(e, .{ key, p.k_gain });
+            e.setValue(if (p.key != null) glue.Head{ .width = pg.dim, .rows = p.rows * pg.kv_heads, .stride = pg.dim, .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) } else glue.Head{ .width = pg.dim, .rows = p.rows * pg.kv_heads, .stride = pg.dim, .heads = pg.kv_heads, .row_stride = keyStride(p), .activation = .bf16, .gain = .bf16, .eps = p.eps, .shift = @intFromBool(p.shift) }, 2);
+            e.setBuffer(p.norm_k.buffer, p.norm_k.offset, 3);
+            e.dispatchGroups(mtl.Size.of(p.rows * pg.kv_heads, 1, 1), mtl.Size.of(64, 1, 1));
+            e.barrier();
+            e.setPipeline(a.io[8]);
+            bind(e, .{ p.norm_k, p.positions });
+            e.setValue(p.rope.apply(.{ .width = pg.dim, .heads = pg.kv_heads, .rows = p.rows, .rotary = pg.rotary, .activation = .bf16, .theta = @floatCast(p.theta), .h_end = p.h_end, .w_end = p.w_end, .plane = p.plane }), 2);
+            e.setBuffer(p.rotated_key.buffer, p.rotated_key.offset, 3);
+            e.dispatchThreads(mtl.Size.of(pg.dim, pg.kv_heads, p.rows), mtl.Size.of(32, 1, 1));
+            e.barrier();
+        } else {
+            @import("attention_prepare.zig").encode(mtl.Size, e, a.io[11], p, true);
+        }
         for (scratch.buffers) |buffer| e.useResource(buffer, mtl.ResourceUsage.read | mtl.ResourceUsage.write);
         for (binding.buffers) |buffer| e.useResource(buffer, mtl.ResourceUsage.read | mtl.ResourceUsage.write);
         useCaches(e, caches);
-        const args = PackArgs{ .rows = plan.rows, .packed_rows = plan.tiles * 16, .heads = g.heads, .kv_heads = g.kv_heads, .dim = g.dim, .group = g.group() };
+        const args = PackArgs{ .rows = plan.rows, .packed_rows = plan.tiles * 16, .heads = g.heads, .kv_heads = g.kv_heads, .dim = g.dim, .group = g.group(), .value_stride = if (p.value != null) g.kv_heads * g.dim else 2 * g.kv_heads * g.dim };
         e.setPipeline(a.io[2]);
         bind(e, .{ p.rotated_key, v, binding.get(.caches), binding.get(.meta), scratch.get(.nodes) });
         e.setValue(args, 5);
@@ -406,12 +396,36 @@ pub const Attention = struct {
         try timing.end();
     }
 
+    /// Fused M5 chains place Q and KV in their consumers' layouts in the norm/RoPE dispatch.
+    pub fn prepareAndEncode(a: *const Attention, e: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, p: Preprocess, out: Ref, caches: []const Cache, gate: ?Ref, prompt: bool, split: bool) !void {
+        return a.prepareAndEncodeSums(e, scratch, binding, plan, p, out, caches, gate, prompt, split, null);
+    }
+    pub fn prepareAndEncodeSums(a: *const Attention, e: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, p: Preprocess, out: Ref, caches: []const Cache, gate: ?Ref, prompt: bool, split: bool, out_sums: ?@import("quant_gpu.zig").Sums) !void {
+        if (p.key != null or p.value != null) {
+            try a.preprocess(e, p);
+            return a.encodeContiguousSums(e, scratch, binding, plan, p.query, p.rotated_key, p.value.?, out, caches, gate, prompt, split, out_sums);
+        }
+        if (p.shift or std.meta.activeTag(p.rope) != .plain or !@import("attention_prepare.zig").direct(a.units, plan.fused)) {
+            try a.preprocess(e, p);
+            return a.encodeSums(e, scratch, binding, plan, p.query, p.rotated_key, p.mixed, out, caches, gate, prompt, split, out_sums);
+        }
+        try @import("attention_prepare_views.zig").checkCache(p, scratch, binding, plan, caches, out);
+        const kv = p.geometry.kv_heads * p.geometry.dim;
+        const v = Ref{ .buffer = p.mixed.buffer, .offset = p.mixed.offset + @as(usize, kv) * 2 };
+        return a.encodeRows(e, scratch, binding, plan, p.query, p.rotated_key, v, 2 * kv, out, caches, gate, prompt, split, p, out_sums);
+    }
     /// `prompt` picks the prompt kernel; `split` reads the head count, constant when one Mac runs it.
-    pub fn encode(a: *const Attention, input_encoder: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, q: Ref, k: Ref, v: Ref, out: Ref, caches: []const Cache, raw_gate: ?Ref, prompt: bool, split: bool) !void {
+    pub const encode = @import("attention_sums.zig").encode;
+    pub const encodeContiguous = @import("attention_sums.zig").encodeContiguous;
+    pub const encodeSums = @import("attention_sums.zig").encodeSums;
+    pub const encodeContiguousSums = @import("attention_sums.zig").encodeContiguousSums;
+    pub fn encodeRows(a: *const Attention, input_encoder: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, q: Ref, k: Ref, v: Ref, value_stride: u32, out: Ref, caches: []const Cache, raw_gate: ?Ref, prompt: bool, split: bool, prepared: ?Preprocess, out_sums: ?@import("quant_gpu.zig").Sums) !void {
         try plan.geometry.check();
+        if (plan.rows == 0) return error.TargetAttentionShape;
         const g = plan.geometry;
         const q_bytes = @as(usize, plan.rows) * g.heads * g.dim * 2;
         const kv_bytes = @as(usize, plan.rows) * g.kv_heads * g.dim * 2;
+        const v_bytes = (@as(usize, plan.rows - 1) * value_stride + g.kv_heads * g.dim) * 2;
         var timing = profile.begin(a.profiler, input_encoder, .attention);
         errdefer timing.cancel();
         const e = timing.encoder;
@@ -419,38 +433,33 @@ pub const Attention = struct {
         try binding.check(plan, caches);
         try spanAligned(q, q_bytes, 16);
         try span(k, kv_bytes);
-        try span(v, kv_bytes);
+        try span(v, v_bytes);
         try span(out, q_bytes);
         if (raw_gate) |gate| {
             try span(gate, 2 * q_bytes);
             try disjoint(out, q_bytes, gate, 2 * q_bytes);
         }
-        const operands = [_]struct { ref: Ref, bytes: usize }{ .{ .ref = q, .bytes = q_bytes }, .{ .ref = k, .bytes = kv_bytes }, .{ .ref = v, .bytes = kv_bytes }, .{ .ref = out, .bytes = q_bytes } };
+        try @import("attention_sums.zig").check(a, plan, q, k, v, out, q_bytes, kv_bytes, v_bytes, caches, raw_gate, scratch, binding, prompt, split, out_sums);
+        const operands = [_]struct { ref: Ref, bytes: usize }{ .{ .ref = q, .bytes = q_bytes }, .{ .ref = k, .bytes = kv_bytes }, .{ .ref = v, .bytes = v_bytes }, .{ .ref = out, .bytes = q_bytes } };
         for (caches) |cache| for (operands) |operand| try apart(cache, plan.geometry, operand.ref, operand.bytes);
         for (scratch.buffers) |buffer| e.useResource(buffer, mtl.ResourceUsage.read | mtl.ResourceUsage.write);
         for (binding.buffers) |buffer| e.useResource(buffer, mtl.ResourceUsage.read | mtl.ResourceUsage.write);
         useCaches(e, caches);
-        const args = PackArgs{ .rows = plan.rows, .packed_rows = plan.tiles * 16, .heads = g.heads, .kv_heads = g.kv_heads, .dim = g.dim, .group = g.group() };
-        e.setPipeline(a.io[2]);
-        bind(e, .{ k, v, binding.get(.caches), binding.get(.meta), scratch.get(.nodes) });
-        e.setValue(args, 5);
-        e.dispatchThreads(mtl.Size.of(g.dim, g.kv_heads, plan.rows), mtl.Size.of(32, 4, 1));
-        e.setPipeline(a.io[0]);
-        bind(e, .{ q, scratch.get(.q_rows), scratch.get(.qa) });
-        e.setValue(args, 3);
-        e.dispatchThreads(mtl.Size.of(g.dim, args.packed_rows, g.kv_heads), mtl.Size.of(32, 4, 1));
+        const args = PackArgs{ .rows = plan.rows, .packed_rows = plan.tiles * 16, .heads = g.heads, .kv_heads = g.kv_heads, .dim = g.dim, .group = g.group(), .value_stride = value_stride };
+        @import("attention_prepare.zig").cache(mtl.Size, e, a.io, prepared, scratch, binding, plan, q, k, v, args);
         if (prompt and a.prompt != null and (plan.geometry.shared_prefix or !a.units) and plan.streams == 1) {
             e.barrier();
             try a.promptRows(e, scratch, binding, plan, out, split);
             if (raw_gate) |gate| {
-                e.setPipeline(a.io[9]);
+                const dg = @import("myelin_open.zig").Hook.resolve(a.myelin_open, 7, g.dim, g.heads, false, "", a.io[9], plan.rows);
+                dg.bind(e);
                 bind(e, .{ out, gate });
                 e.setValue(glue.Element{ .width = g.dim, .heads = g.heads, .rows = plan.rows, .activation = .bf16 }, 2);
                 e.setBuffer(out.buffer, out.offset, 3);
-                e.dispatchThreads(mtl.Size.of(g.dim, g.heads, plan.rows), mtl.Size.of(32, 1, 1));
+                e.dispatchThreads(mtl.Size.of(g.dim, g.heads, plan.rows), dg.tg(32, 1, 1));
                 e.barrier();
             }
-        } else try a.treeRows(e, scratch, binding, plan, q, out, raw_gate, args, split);
+        } else try a.treeRows(e, scratch, binding, plan, q, out, raw_gate, args, split, out_sums);
         try timing.end();
     }
     /// `grid` at pick + 16 when every value some row must not see is finite, else at pick + 28; the other grid is 0.
@@ -499,7 +508,7 @@ pub const Attention = struct {
         e.barrier();
     }
     /// Trees and decoded rows: cached keys by chunk (prefix), the round's own by path (tail), merged and gated.
-    fn treeRows(a: *const Attention, e: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, q: Ref, out: Ref, raw_gate: ?Ref, args: PackArgs, split: bool) !void {
+    fn treeRows(a: *const Attention, e: mtl.ComputeEncoder, scratch: *const Scratch, binding: *const Binding, plan: Plan, q: Ref, out: Ref, raw_gate: ?Ref, args: PackArgs, split: bool, out_sums: ?@import("quant_gpu.zig").Sums) !void {
         const g = plan.geometry;
         const join = if (plan.pairs > 0) a.join else null;
         if (!plan.fused) {
@@ -539,11 +548,15 @@ pub const Attention = struct {
             e.dispatchGroups(mtl.Size.of(g.kv_heads, plan.tail_chunks, plan.rows), mtl.Size.of(128, 1, 1));
             e.barrier();
         }
-        e.setPipeline(if (join) |j| j[if (split) 2 else 3] else a.io[if (split) 4 else 10]);
+        e.setPipeline(if (join) |j| j[if (split) 2 else 3] else a.io[if (split) 4 else if (out_sums != null) 13 else 10]);
         bind(e, .{ scratch.get(.poa), scratch.get(.pma), scratch.get(.pla), scratch.get(.pob), scratch.get(.pmb), scratch.get(.plb), binding.get(.meta), scratch.get(.nodes), out, raw_gate orelse out });
         e.setValue(@as(u32, @intFromBool(raw_gate != null)), 10);
         if (split) e.setValue(g.heads, 11);
         if (join != null) e.setBuffer(scratch.get(.mates).buffer, 0, 12);
+        if (out_sums) |xs| {
+            e.setBuffer(xs.ref.buffer, xs.ref.offset, 11);
+            e.setValue(xs.stride, 12);
+        }
         e.dispatchGroups(mtl.Size.of(g.kv_heads, plan.rows * g.group(), 1), mtl.Size.of(32, 1, 1));
         e.barrier();
     }

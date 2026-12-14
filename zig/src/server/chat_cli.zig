@@ -13,7 +13,7 @@ const stop = @import("benchmark_stop.zig");
 const environment = @import("sys").environment;
 const credential = @import("sys").credential;
 const Allocator = std.mem.Allocator;
-const Sig = std.posix.SIG;
+const Sig = stop.Sig;
 
 const windows = builtin.os.tag == .windows;
 /// The serve child waits on POSIX signals, as the benchmark's does, so Windows chats only with a running server.
@@ -448,5 +448,5 @@ fn fail(ctx: *const Context, message: []const u8) !u8 {
 }
 
 test {
-    if (comptime !windows) _ = @import("chat_cli_kp50_test.zig");
+    if (comptime !windows) _ = @import("chat_cli_credential_test.zig");
 }

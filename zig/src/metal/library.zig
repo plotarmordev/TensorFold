@@ -5,6 +5,7 @@ const platform = @import("sys");
 const metal4 = @import("metal4.zig");
 const types = @import("types.zig");
 const Device = @import("device.zig").Device;
+const built = @import("built.zig");
 
 const Id = objc.Id;
 
@@ -55,6 +56,7 @@ pub const Library = struct {
 
     /// A metallib file on disk.
     pub fn fromFile(device: Device, path: []const u8) Error!Library {
+        built.missed(); // bytes from outside the binary: a watching witness covers less than the load
         const str = objc.string(path);
         defer objc.release(str);
         const url = objc.msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{str});
@@ -65,6 +67,7 @@ pub const Library = struct {
 
     /// A metallib held in memory (for example embedded in the executable); Metal copies the bytes.
     pub fn fromBytes(device: Device, bytes: []const u8) Error!Library {
+        built.report(bytes, null);
         const data = dispatch_data_create(bytes.ptr, bytes.len, null, null) orelse return error.LibraryLoad;
         defer dispatch_release(data);
         var err: ?Id = null;
@@ -74,8 +77,22 @@ pub const Library = struct {
 
     /// Metal source compiled now with `options`.
     pub fn fromSource(device: Device, source: []const u8, options: CompileOptions) Error!Library {
+        return fromSourceImpl(device, source, options, true, null);
+    }
+    /// The same compile, for callers whose expected failure must not log an error.
+    pub fn fromSourceNoLog(device: Device, source: []const u8, options: CompileOptions) Error!Library {
+        return fromSourceImpl(device, source, options, false, null);
+    }
+    /// The same quiet compile, copying any Metal compiler error text into `err_buf` (`err_len` bytes).
+    pub fn fromSourceWithLog(device: Device, source: []const u8, options: CompileOptions, err_buf: []u8, err_len: *usize) Error!Library {
+        return fromSourceImpl(device, source, options, false, .{ .buf = err_buf, .len = err_len });
+    }
+    const Capture = struct { buf: []u8, len: *usize };
+    fn fromSourceImpl(device: Device, source: []const u8, options: CompileOptions, comptime log_errors: bool, capture: ?Capture) Error!Library {
+        if (capture) |c| c.len.* = 0;
         const timing = @import("profile").startup_receipt.span(.metal_source_build);
         defer timing.end();
+        built.report(source, .{ @intCast(@backingInt(options.math_mode)), @intCast(@backingInt(options.math_functions)), options.language });
         const str = objc.string(source);
         defer objc.release(str);
         const opts = objc.msg(Id, objc.msg(Id, objc.class("MTLCompileOptions"), "alloc", .{}), "init", .{});
@@ -85,14 +102,21 @@ pub const Library = struct {
         objc.msg(void, opts, "setLanguageVersion:", .{options.language});
         var err: ?Id = null;
         const id = objc.msg(?Id, device.id, "newLibraryWithSource:options:error:", .{ str, opts, &err });
-        return .{ .id = id orelse return fail("source ({d} bytes): {s}", source.len, err) };
+        if (id) |value| return .{ .id = value };
+        if (capture) |c| copyErrText(c.buf, c.len, err);
+        if (log_errors) return fail("source ({d} bytes): {s}", source.len, err);
+        return error.LibraryLoad;
     }
 
     pub fn function(self: Library, name: []const u8) Error!Id {
+        return self.functionImpl(name, false);
+    }
+
+    fn functionImpl(self: Library, name: []const u8, quiet: bool) Error!Id {
         const str = objc.string(name);
         defer objc.release(str);
         return objc.msg(?Id, self.id, "newFunctionWithName:", .{str}) orelse {
-            std.log.err("no function {s} in the library", .{name});
+            if (!quiet) std.log.err("no function {s} in the library", .{name});
             return error.NoFunction;
         };
     }
@@ -101,6 +125,13 @@ pub const Library = struct {
         objc.release(self.id);
     }
 };
+
+fn copyErrText(dst: []u8, out_len: *usize, err: ?Id) void {
+    const txt = std.mem.span(objc.errorText(err));
+    const n = @min(dst.len, txt.len);
+    @memcpy(dst[0..n], txt[0..n]);
+    out_len.* = n;
+}
 
 fn fail(comptime fmt: []const u8, what: anytype, err: ?Id) Error {
     std.log.err("library " ++ fmt, .{ what, objc.errorText(err) });
@@ -117,18 +148,34 @@ pub const Pipeline = struct {
 
     /// The kernel `name` of `library`; `indirect` lets indirect command buffers use it.
     pub fn init(device: Device, library: Library, name: []const u8, indirect: bool) Error!Pipeline {
-        return make(device, library, name, indirect, false);
+        var dummy: [1]u8 = undefined;
+        var dummy_len: usize = 0;
+        return make(device, library, name, indirect, false, &dummy, &dummy_len, false);
     }
 
     /// `init` for a pipeline the caller can do without: a failed build is logged as info, not as an error.
     pub fn initOptional(device: Device, library: Library, name: []const u8, indirect: bool) Error!Pipeline {
-        return make(device, library, name, indirect, true);
+        var dummy: [1]u8 = undefined;
+        var dummy_len: usize = 0;
+        return make(device, library, name, indirect, true, &dummy, &dummy_len, false);
     }
 
-    fn make(device: Device, library: Library, name: []const u8, indirect: bool, optional: bool) Error!Pipeline {
+    /// `init` that captures any missing-function or pipeline error message into `err_buf` without spamming logs.
+    pub fn initWithLog(device: Device, library: Library, name: []const u8, indirect: bool, err_buf: []u8, err_len: *usize) Error!Pipeline {
+        return make(device, library, name, indirect, true, err_buf, err_len, true);
+    }
+
+    fn make(device: Device, library: Library, name: []const u8, indirect: bool, optional: bool, err_buf: []u8, err_len: *usize, capture: bool) Error!Pipeline {
+        err_len.* = 0;
         const timing = @import("profile").startup_receipt.span(.metal_pipeline_build);
         defer timing.end();
-        const func = try library.function(name);
+        const func = library.functionImpl(name, capture) catch |e| {
+            if (capture) {
+                const msg = std.fmt.bufPrint(err_buf, "missing kernel entry point: {s}", .{name}) catch err_buf[0..0];
+                err_len.* = msg.len;
+            }
+            return e;
+        };
         defer objc.release(func);
         var err: ?Id = null;
         const desc = objc.msg(Id, objc.msg(Id, objc.class("MTLComputePipelineDescriptor"), "alloc", .{}), "init", .{});
@@ -142,10 +189,18 @@ pub const Pipeline = struct {
             objc.msg(void, desc, "setLabel:", .{label});
         }
         const id = objc.msg(?Id, device.id, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{ desc, @as(usize, 0), @as(?*anyopaque, null), &err });
-        return .{ .id = id orelse {
-            if (optional) std.log.info("pipeline {s}: {s}", .{ name, objc.errorText(err) }) else std.log.err("pipeline {s}: {s}", .{ name, objc.errorText(err) });
+        const resolved = id orelse {
+            if (capture) {
+                copyErrText(err_buf, err_len, err);
+            } else if (optional) {
+                std.log.info("pipeline {s}: {s}", .{ name, objc.errorText(err) });
+            } else {
+                std.log.err("pipeline {s}: {s}", .{ name, objc.errorText(err) });
+            }
             return error.PipelineBuild;
-        } };
+        };
+        built.reportPipeline(name, indirect);
+        return .{ .id = resolved };
     }
 
     pub fn maxThreads(self: Pipeline) usize {
@@ -154,6 +209,10 @@ pub const Pipeline = struct {
 
     pub fn simdWidth(self: Pipeline) usize {
         return objc.msg(usize, self.id, "threadExecutionWidth", .{});
+    }
+
+    pub fn staticThreadgroupBytes(self: Pipeline) usize {
+        return objc.msg(usize, self.id, "staticThreadgroupMemoryLength", .{});
     }
 
     pub fn deinit(self: Pipeline) void {

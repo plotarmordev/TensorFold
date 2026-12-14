@@ -20,24 +20,30 @@ pub fn attach(ctx: *anyopaque, store: *Store) void {
     h.recall = store;
 }
 
-/// A drafted request's reader of the record (null: no record, a request that drafts nothing, or a salted one).
+/// A drafted request's reader of the record (null: no record, a request that drafts nothing, a salted or scoped one).
 pub fn reader(h: *LaneHost, job: *Job) ?*lanes.recall.Reader {
     const store = h.recall orelse return null;
-    if (!job.request.drafts or job.request.salted) return null;
-    job.recall.reader = .{ .gpa = h.gpa, .shared = &store.shared };
+    if (!job.request.drafts or job.request.salted or job.request.scope != 0) return null;
+    const p = store.shared.params;
+    job.recall.reader = .{
+        .gpa = h.gpa,
+        .shared = &store.shared,
+        .params = p,
+        .short_head = if (!h.core.cfg.family_mtp and p.shortEnabled()) 1.0 else null,
+    };
     job.recall.reading = true;
     return &job.recall.reader;
 }
 
 /// Its prompt and reply go in unless it is a background pass, an untaught, prompt-only (no reply) or salted request.
 fn writes(job: *const Job) bool {
-    return !job.request.background and !job.request.untaught and !job.request.promptOnly() and !job.request.salted;
+    return job.request.scope == 0 and !job.request.background and !job.request.untaught and !job.request.promptOnly() and !job.request.salted;
 }
 
 /// The prompt pass ended: what came before its resume point an earlier request read already.
 pub fn prompted(h: *LaneHost, job: *Job) void {
     const store = h.recall orelse return;
-    if (writes(job)) store.readPrompt(job.request.prompt, job.stream.cached);
+    if (writes(job)) store.readPrompt(job.request.prompt, @import("lane_remote.zig").cachedOwn(job)); // a remote prefix: unread
 }
 
 /// The stream ended: its reply goes in after its prompt's tail; `stats` with its reader's counters for the reply.

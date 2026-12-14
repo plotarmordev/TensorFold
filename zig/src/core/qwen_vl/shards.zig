@@ -4,6 +4,8 @@ const st = @import("../safetensors.zig");
 
 pub const prefix = "vision_tower.";
 
+pub const headersAt = headersFor;
+
 pub const Src = struct { path: [:0]const u8, off: u64, e: st.Entry };
 
 /// Every vision tensor's file, offset and header entry, found through the shard index (or the one file).
@@ -60,7 +62,7 @@ pub fn towerPrefix(names: []const []const u8) ![]const u8 {
 /// The tower's prefix in `dir`: among the shard index's names, else the one file's.
 pub fn findPrefix(arena: std.mem.Allocator, io: std.Io, dir: []const u8) ![]const u8 {
     const index = try std.fs.path.join(arena, &.{ dir, "model.safetensors.index.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, index, arena, .limited(64 << 20)) catch return towerPrefix((try headersFor(arena, io, dir, "")).keys());
+    const text = std.Io.Dir.cwd().readFileAlloc(io, index, arena, .limited(64 << 20)) catch return towerPrefix((try headersAt(arena, io, dir, "")).keys());
     const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     if (doc != .object) return error.BadIndex;
     const map = doc.object.get("weight_map") orelse return error.BadIndex;

@@ -305,3 +305,138 @@ test "Mini Metal opt-in DSpark drafting preserves target tokens and rolls back e
     try std.testing.expectEqual(@as(?u32, ids.len), restored.cached);
     try expectTokens(&refs.second.?, &restored);
 }
+
+test "Mini Metal verify tree matches serial target bit-for-bit across all branches" {
+    const dir = try checkpoint();
+    const model = try Model.load(gpa, io, dir);
+    defer model.deinit();
+    const target = try backend.Metal.init(gpa, model, .{ .capacity = context, .streams = 3, .budget = 4 * st.cacheBytes(context) });
+    defer target.deinit();
+    try target.warm();
+    const b = target.backend();
+    try b.vtable.prepare_features.?(b.ptr, &taps);
+    const ids = prompt(history + 4, 5);
+    const vocab = model.config.text.unpadded_vocab;
+    const parents = [_]i32{ -1, 0, 0, 1, 2, 4 };
+    const positions = [_]u64{ ids.len + 1, ids.len + 2, ids.len + 2, ids.len + 3, ids.len + 3, ids.len + 4 };
+    const branch_paths = [_][]const u32{ &.{0}, &.{ 0, 2 }, &.{ 0, 2, 4, 5 } };
+
+    var base = try lanes.Stream.init(gpa, .{ .id = "tree-base", .prompt = &ids, .max_new = made });
+    defer base.deinit(gpa);
+    try b.prefill(&base);
+    defer b.release(&base);
+    const root_tok = try b.read(try b.first(&base, ids.len));
+    const snap = try backend.Metal.snapSave(target, &base, @intCast(ids.len));
+    defer backend.Metal.snapDrop(target, snap);
+
+    var draft_toks: [5]u32 = undefined;
+    for (&draft_toks, 0..) |*t, i| t.* = @intCast((root_tok + 13 + i * 29) % vocab);
+    const tree_inputs = [_]u32{ root_tok, draft_toks[0], draft_toks[1], draft_toks[2], draft_toks[3], draft_toks[4] };
+
+    for (branch_paths) |path| {
+        var ts = try lanes.Stream.init(gpa, .{ .id = "tree", .prompt = &ids, .max_new = made, .reuse = .{ .saved = snap, .at = @intCast(ids.len) } });
+        defer ts.deinit(gpa);
+        var rs = try lanes.Stream.init(gpa, .{ .id = "serial", .prompt = &ids, .max_new = made, .reuse = .{ .saved = snap, .at = @intCast(ids.len) } });
+        defer rs.deinit(gpa);
+        try b.prefill(&ts);
+        defer b.release(&ts);
+        try b.prefill(&rs);
+        defer b.release(&rs);
+
+        var sampled: [6]u32 = undefined;
+        var echoed: [5]u32 = undefined;
+        var out = [_]lanes.backend.Verified{.{ .sampled = &sampled, .drafts = &echoed }};
+        const win = [_]lanes.backend.Window{.{ .stream = &ts, .pending = root_tok, .held = 0, .tokens = &draft_toks, .parents = &parents, .positions = &positions }};
+        try b.verify(&win, &out);
+        const verify_logits = try gpa.dupe(f32, target.scratch.logits_all.slice(f32, 6 * vocab));
+        defer gpa.free(verify_logits);
+
+        try b.keep(&win, &.{path});
+        const tc = target.caches.get(&ts).?;
+        const tree_kept_logits = try gpa.dupe(f32, tc.logits.slice(f32, vocab));
+        defer gpa.free(tree_kept_logits);
+
+        const rc = target.caches.get(&rs).?;
+        for (path, 0..) |node, j| {
+            const got_tok = try b.read(try b.queue(&rs, .{ .value = tree_inputs[node] }, ids.len + 1 + j));
+            try std.testing.expectEqual(got_tok, sampled[node]);
+            for (rc.logits.slice(f32, vocab), verify_logits[node * vocab ..][0..vocab]) |a, c| {
+                try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(c)));
+            }
+        }
+        for (rc.logits.slice(f32, vocab), tree_kept_logits) |a, c| {
+            try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(c)));
+        }
+        const next_t = try b.read(try b.queue(&ts, .{ .value = draft_toks[0] }, ids.len + path.len + 1));
+        const next_r = try b.read(try b.queue(&rs, .{ .value = draft_toks[0] }, ids.len + path.len + 1));
+        try std.testing.expectEqual(next_r, next_t);
+        for (rc.logits.slice(f32, vocab), tc.logits.slice(f32, vocab)) |a, c| {
+            try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(c)));
+        }
+    }
+}
+
+test "Mini Metal fills a prompt a chunk a call to the whole pass's first row and features" {
+    const dir = try checkpoint();
+    const ids = prompt(64, 5);
+    const cuts = [_]u32{ 20, 41 };
+    const model = try Model.load(gpa, io, dir);
+    defer model.deinit();
+    const target = try backend.Metal.init(gpa, model, .{ .capacity = context, .streams = 2, .budget = 2 * st.cacheBytes(context) });
+    defer target.deinit();
+    const b = target.backend();
+    try b.vtable.prepare_features.?(b.ptr, &taps);
+    var whole = try lanes.Stream.init(gpa, .{ .id = "whole", .prompt = &ids, .max_new = made, .drafts = false, .logprobs = 3, .chunks = &cuts });
+    defer whole.deinit(gpa);
+    try b.prefill(&whole);
+    defer b.release(&whole);
+    try std.testing.expectEqual(@as(u32, ids.len), whole.fill_at.load(.monotonic));
+    var stepped = try lanes.Stream.init(gpa, .{ .id = "stepped", .prompt = &ids, .max_new = made, .drafts = false, .logprobs = 3, .chunks = &cuts });
+    defer stepped.deinit(gpa);
+    defer b.release(&stepped);
+    var from: u32 = 0;
+    for ([_]u32{ 20, 41, ids.len }) |end| {
+        try std.testing.expectEqual(end == ids.len, try b.vtable.prefill_step.?(b.ptr, &stepped, 0));
+        try std.testing.expectEqual(end, stepped.fill_at.load(.monotonic));
+        // A chunk's rows are held until the next forward, and an earlier chunk's are not.
+        try std.testing.expectEqual(end - from, (try b.features(&stepped, &taps, from, end - from)).rows);
+        if (from > 0) try std.testing.expectError(error.Inkling2TapsNotHeld, b.features(&stepped, &taps, 0, from));
+        from = end;
+    }
+    try std.testing.expectEqualSlices(u8, &(try featureRow(b, &whole, ids.len - 1)), &(try featureRow(b, &stepped, ids.len - 1)));
+    const whole_first = try b.read(try b.first(&whole, ids.len));
+    const whole_row = try b.firstRow(&whole);
+    try std.testing.expectEqual(whole_first, try b.read(try b.first(&stepped, ids.len)));
+    try expectFirstRow(whole_row, try b.firstRow(&stepped));
+}
+
+test "Mini Metal releases a stepped prompt's cache and budget when it is cancelled between two steps" {
+    const dir = try checkpoint();
+    const ids = prompt(64, 7);
+    const cuts = [_]u32{ 20, 41 };
+    const model = try Model.load(gpa, io, dir);
+    defer model.deinit();
+    const target = try backend.Metal.init(gpa, model, .{ .capacity = context, .streams = 2, .budget = 2 * st.cacheBytes(context) });
+    defer target.deinit();
+    const b = target.backend();
+    const Flag = struct {
+        var cancelled = false;
+        fn check(_: *anyopaque) bool {
+            return cancelled;
+        }
+    };
+    var dummy: u8 = 0;
+    Flag.cancelled = false;
+    var s = try lanes.Stream.init(gpa, .{ .id = "cut", .prompt = &ids, .max_new = made, .drafts = false, .chunks = &cuts, .cancel_check = .{ .ptr = &dummy, .check = Flag.check } });
+    defer s.deinit(gpa);
+    defer b.release(&s);
+    const held = target.held;
+    try std.testing.expect(!try b.vtable.prefill_step.?(b.ptr, &s, 0));
+    try std.testing.expectEqual(@as(u32, 20), s.fill_at.load(.monotonic));
+    try std.testing.expect(target.held > held);
+    try std.testing.expect(target.caches.contains(&s));
+    Flag.cancelled = true;
+    try std.testing.expectError(error.Cancelled, b.vtable.prefill_step.?(b.ptr, &s, 0));
+    try std.testing.expect(!target.caches.contains(&s));
+    try std.testing.expectEqual(held, target.held);
+}

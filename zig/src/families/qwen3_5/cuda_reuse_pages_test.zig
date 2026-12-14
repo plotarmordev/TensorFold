@@ -76,10 +76,12 @@ test "Qwen paged reuse: a bf16 save and restore copy a page each into the copy's
     api.cuStreamSynchronize = Mock.sync;
     const d: cuda.Driver = .{ .lib = undefined, .api = api };
     var e: engine.Engine = undefined;
+    e.lp = null;
     e.kit = null;
     e.gpa = t.allocator;
     e.d = &d;
     e.g = undefined;
+    e.g.loop = null;
     e.g.hidden = 5120;
     e.g.k_heads = 16;
     e.g.v_heads = 48;

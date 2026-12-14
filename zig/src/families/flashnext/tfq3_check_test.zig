@@ -9,7 +9,7 @@ const at_scales: usize = 49152;
 const at_weights: usize = 65536;
 /// One gate, up and down room at 5 bits: every expert's records point at them (a small valid shard).
 const proj_words: usize = 640 * 2560 * 5 / 32;
-const file_len: usize = at_weights + 3 * proj_words * 4;
+const file_len: usize = at_weights + 6 * proj_words * 4; // every record's three projections, then expert 7's at 5 bits
 
 fn header(layer: u32) check.LayerHeader {
     var h = std.mem.zeroes(check.LayerHeader);
@@ -20,7 +20,7 @@ fn header(layer: u32) check.LayerHeader {
     h.num_tensors = 3 * check.num_experts;
     h.hidden_size = check.hidden_size;
     h.moe_inter = check.moe_inter;
-    h.stream_words = 3 * proj_words;
+    h.stream_words = 6 * proj_words;
     h.scale_halfs = 300;
     h.off_meta = at_meta;
     h.off_scales = at_scales;
@@ -38,14 +38,14 @@ fn expert(bits: u32) check.ExpertMeta {
     return e;
 }
 
-/// A whole shard in `buf`: header, 512 expert records (`e` each; expert 7 at 5 bits), zero sections.
+/// A whole shard in `buf`: header, 512 expert records (`e` each, one exact copy; expert 7 at 5 bits in its own words).
 fn shard(buf: []u8, h: check.LayerHeader, e: check.ExpertMeta) []u8 {
     @memset(buf, 0);
     @memcpy(buf[0..@sizeOf(check.LayerHeader)], std.mem.asBytes(&h));
     const off: usize = @intCast(@min(h.off_meta, buf.len));
     for (0..check.num_experts) |i| {
         var m = e;
-        if (i == 7 and e.b_bits == 4) m.b_bits = 5;
+        if (i == 7 and e.b_bits == 4) m = .{ .b_bits = 5, .heat_rank = 0, .gate_word_off = 3 * proj_words, .up_word_off = 4 * proj_words, .down_word_off = 5 * proj_words, .gate_sc_off = e.gate_sc_off, .up_sc_off = e.up_sc_off, .down_sc_off = e.down_sc_off, .gate_snr_db = 0, .up_snr_db = 0, .down_snr_db = 0, .reserved = .{ 0, 0 } };
         const at = off + i * @sizeOf(check.ExpertMeta);
         if (at + @sizeOf(check.ExpertMeta) <= buf.len) @memcpy(buf[at..][0..@sizeOf(check.ExpertMeta)], std.mem.asBytes(&m));
     }
@@ -61,11 +61,11 @@ test "Flash Next TFQ3 check: a valid shard passes, and each bad header, section 
     try t.expect(!(try check.layer(shard(buf, header(3), expert(3)), 3)).has_5b);
     // the MTP shard is checked whole with no layer to match
     _ = try check.layer(shard(buf, header(47), expert(4)), null);
-    // metadata off its 8-byte alignment is decoded by copy, never read through a misaligned pointer (E332)
+    // metadata off its 8-byte alignment is decoded by copy, never read through a misaligned pointer
     var odd = header(3);
     odd.off_meta = 145;
     _ = try check.layer(shard(buf, odd, expert(4)), 3);
-    // E332: layer 1's shard named layer_00.tffpw
+    // Regression: layer 1's shard named layer_00.tffpw
     try t.expectError(error.Tfq3Layer, check.layer(shard(buf, header(1), expert(4)), 0));
     const Case = struct { anyerror, check.LayerHeader, check.ExpertMeta };
     var cases: [13]Case = undefined;
@@ -78,25 +78,25 @@ test "Flash Next TFQ3 check: a valid shard passes, and each bad header, section 
     cases[2][0] = error.Tfq3Geometry;
     cases[3][1].hidden_size = 4096;
     cases[3][0] = error.Tfq3Geometry;
-    cases[4][1].off_meta = std.math.maxInt(u64) - 16383; // wrapped to 16384 unchecked (E332)
+    cases[4][1].off_meta = std.math.maxInt(u64) - 16383; // wrapped to 16384 unchecked
     cases[4][0] = error.Tfq3Overflow;
-    cases[5][1].scale_halfs = @as(u64, 1) << 63; // times two wrapped to zero unchecked (E332)
+    cases[5][1].scale_halfs = @as(u64, 1) << 63; // times two wrapped to zero unchecked
     cases[5][0] = error.Tfq3Overflow;
-    cases[6][1].stream_words = @as(u64, 1) << 62; // times four wrapped to zero unchecked (E332)
+    cases[6][1].stream_words = @as(u64, 1) << 62; // times four wrapped to zero unchecked
     cases[6][0] = error.Tfq3Overflow;
     cases[7][1].off_weights = at_scales;
     cases[7][0] = error.Tfq3Overlap;
     cases[8][1].off_meta = 100;
     cases[8][0] = error.Tfq3Overlap;
-    cases[9][1].stream_words = 3 * proj_words + 1; // past the file
+    cases[9][1].stream_words = 6 * proj_words + 1; // past the file
     cases[10][2].b_bits = 6;
     cases[10][0] = error.Tfq3Bits;
-    cases[11][2].down_word_off = 3 * proj_words - 640 * 2560 * 4 / 32 + 4; // the 4-bit down's last uint4 past it
+    cases[11][2].down_word_off = 6 * proj_words - 640 * 2560 * 4 / 32 + 4; // the 4-bit down's last uint4 past it
     cases[12][2].down_sc_off += 1;
     for (cases) |c| try t.expectError(c[0], check.layer(shard(buf, c[1], c[2]), 3));
 }
 
-test "Flash Next TFQ3 check: E332's 65,540-byte shard cannot back its experts' matrices" {
+test "Flash Next TFQ3 check: a 65,540-byte shard cannot back its experts' matrices" {
     const buf = try t.allocator.alloc(u8, 65540);
     defer t.allocator.free(buf);
     var h = header(0);
@@ -163,7 +163,7 @@ test "Flash Next TFQ3 check: the sidecar scan admits checked shards only, and na
     try t.expect(p.any and p.layers[0] and !p.layers[1] and p.mtp);
     try t.expectEqual(@as(u64, 2 * file_len), p.routed_bytes);
     try t.expectEqual(@as(u64, 2 * file_len + check.tables_bytes), p.total_bytes);
-    // E332: a 16-byte sidecar relaxed admission by its presence alone; now it is refused before any construction
+    // Regression: a 16-byte sidecar relaxed admission by its presence alone; now it is refused before any construction
     try tmp.dir.writeFile(io, .{ .sub_path = "layer_01.tffpw", .data = "0123456789abcdef" });
     try t.expectError(error.Tfq3Truncated, files.scan(io, dir, 48));
     // a layer file holding another layer's shard
@@ -173,10 +173,10 @@ test "Flash Next TFQ3 check: the sidecar scan admits checked shards only, and na
     try t.expect((try files.scan(io, dir, 1)).layers[0]);
 }
 
-test "Flash Next TFQ3 check: a 4-bit projection's words start on the 16 bytes the kernels' uint4 loads read (E333)" {
+test "Flash Next TFQ3 check: a 4-bit projection's words start on the 16 bytes the kernels' uint4 loads read" {
     const buf = try t.allocator.alloc(u8, file_len);
     defer t.allocator.free(buf);
-    // E333's witness and its siblings: each 4-bit projection one word off is refused by name
+    // Regression witnesses: each 4-bit projection one word off is refused by name
     for (0..3) |p| {
         var e = expert(4);
         switch (p) {
@@ -186,7 +186,7 @@ test "Flash Next TFQ3 check: a 4-bit projection's words start on the 16 bytes th
         }
         try t.expectError(error.Tfq3Misaligned, check.layer(shard(buf, header(3), e), 3));
     }
-    // controls: gate at 0 is E333's aligned control, and 3/5-bit words read one at a time take any offset
+    // controls: gate at 0 is the aligned control, and 3/5-bit words read one at a time take any offset
     var aligned = expert(4);
     aligned.gate_word_off = 4;
     _ = try check.layer(shard(buf, header(3), aligned), 3);
@@ -194,7 +194,28 @@ test "Flash Next TFQ3 check: a 4-bit projection's words start on the 16 bytes th
         var odd = expert(bits);
         odd.gate_word_off = 1;
         odd.up_word_off += 1;
-        odd.down_word_off = 3 * proj_words - 640 * 2560 * bits / 32 - 1;
+        odd.down_word_off = 3 * proj_words - 640 * 2560 * bits / 32 + 1; // odd, and clear of up's words
         _ = try check.layer(shard(buf, header(3), odd), 3);
     }
+}
+
+test "Flash Next TFQ3 check: each projection is checked whole before the next, so a gate past its section wins" {
+    const buf = try t.allocator.alloc(u8, file_len);
+    defer t.allocator.free(buf);
+    // gate on a uint4 but past the words, up off one: CUDA's all-alignments-first order refuses this as misaligned
+    var e = expert(4);
+    e.gate_word_off = 6 * proj_words;
+    e.up_word_off += 1;
+    try t.expectError(error.Tfq3Truncated, check.layer(shard(buf, header(3), e), 3));
+}
+
+test "Flash Next TFQ3 check: experts on partly the same words are refused; the shard's exact copies stay" {
+    const buf = try t.allocator.alloc(u8, file_len);
+    defer t.allocator.free(buf);
+    _ = shard(buf, header(3), expert(4)); // every 4-bit record one exact copy of the others
+    _ = try check.layer(buf, 3);
+    var e = expert(4);
+    e.gate_word_off = proj_words / 2; // half of expert 0's gate words and the start of its up
+    @memcpy(buf[at_meta + 3 * @sizeOf(check.ExpertMeta) ..][0..@sizeOf(check.ExpertMeta)], std.mem.asBytes(&e));
+    try t.expectError(error.Tfq3SharedRange, check.layer(buf, 3));
 }

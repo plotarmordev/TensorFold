@@ -2,6 +2,21 @@
 const std = @import("std");
 const q = @import("tensorfold").qwen27;
 
+test "qwen27 bank boundary: producer sums stay disabled for every device and round" {
+    const Device = struct {
+        units: bool,
+        pub fn tensorUnits(d: @This()) bool {
+            return d.units;
+        }
+    };
+    const Kernels = struct { prompt: bool };
+    const Model = struct { device: Device, kernels: Kernels };
+    for ([_]bool{ false, true }) |units| for ([_]bool{ false, true }) |prompt| for ([_]?u8{ null, 1 }) |reduce| {
+        const model = Model{ .device = .{ .units = units }, .kernels = .{ .prompt = prompt } };
+        try std.testing.expectEqual(false, q.forward.outSums(&model, reduce));
+    };
+}
+
 test "qwen27 bank boundary: a pending keep rejects resizing and trimming" {
     var runner: q.decode_round.Runner = undefined;
     runner.failed = false;
@@ -26,7 +41,7 @@ fn unusedTail(ptr: *anyopaque, _: @import("metal").ComputeEncoder) !void {
     const called: *bool = @ptrCast(@alignCast(ptr));
     called.* = true;
 }
-test "qwen27 bank boundary: a verify tail cannot run on prompt heads or accepted chains" {
+test "qwen27 bank boundary: a verify tail cannot run without logits (head == .none)" {
     var model: q.model.Model = undefined;
     model.frame.capacity = 16;
     model.config.looped = false;
@@ -40,7 +55,7 @@ test "qwen27 bank boundary: a verify tail cannot run on prompt heads or accepted
     var round: q.round_plan.Round = undefined;
     round.ids = @constCast(&[_]u32{0});
     try std.testing.expectError(error.BadVerifyTail, runner.verifyHead(&round, .none));
-    try std.testing.expectError(error.BadVerifyTail, runner.advance(&round, .all));
+    try std.testing.expectError(error.BadVerifyTail, runner.advance(&round, .none));
     model.config.looped = true;
     try std.testing.expectError(error.BadVerifyTail, runner.verifyHead(&round, .none));
     try std.testing.expectError(error.BadVerifyTail, runner.advance(&round, .none));

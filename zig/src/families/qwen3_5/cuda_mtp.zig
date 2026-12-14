@@ -12,10 +12,6 @@ pub const mtp_draw = @import("cuda_mtp_draw.zig");
 const types = @import("cuda_mtp_types.zig");
 const memory = @import("cuda_mtp_memory.zig");
 
-fn arrayBytes(a: usize, b: usize, c: usize) !usize {
-    return weights.checkedMul(try weights.checkedMul(a, b), c);
-}
-
 const E = engine.Engine;
 const DeviceBuffer = cuda.DeviceBuffer;
 const dr = lanes.drafter;
@@ -86,6 +82,7 @@ pub const Mtp = struct {
     staged: cuda.HostBuffer, // pinned: ids, ancestors and async batch slots up; token results down
     tab: u64, // a batched pass's RingRow table (cuda_mtp_batch.zig)
     batch: bool = true,
+    shared_passes: u64 = 0, // completed MTP passes spanning distinct stream contexts
     batch_passes: u64 = 0, // batched passes run, for the GPU check
     streams: std.AutoHashMapUnmanaged(*Stream, *Ctx) = .empty,
     /// Contexts between streams, allocated and run once (`reserve`), as the driver stalls a buffer's first kernel.
@@ -129,16 +126,18 @@ pub const Mtp = struct {
             d.depth = try platform.environment.read(u32, "TF_MTP_DRAFTS", types.default_depth);
         }
         d.trees = try platform.environment.read(bool, "TF_MTP_TREES", false);
+        if (e.g.arith == .sensenova) d.trees = false;
         if (d.depth == 0) return error.MtpDepthZero;
         d.depth = @min(d.depth, max_drafts);
         d.batch = try platform.environment.read(bool, "TF_MTP_BATCH", true);
         try d.initializeMemorySizes();
-        try memory.check(gpa, io, e.g, dir, d.scratch_bytes, d.ring_bytes, calibration_cache_bytes, room);
+        try memory.check(gpa, io, e.g, dir, d.scratch_bytes, d.area_bytes, calibration_cache_bytes, room);
         d.mod = try cuda.Module.load(e.d, cuda.kernels.qwen36_mtp);
         errdefer d.mod.unload();
         d.dmod = try cuda.Module.load(e.d, cuda.kernels.qwen35_draft);
         errdefer d.dmod.unload();
         inline for (@typeInfo(types.Fns).@"struct".field_names) |name| @field(d.fns, name) = try d.mod.function("tf_q36m_" ++ name);
+        if (e.g.exlr8) d.fns.norm_rope = try d.mod.function("tf_q36m_norm_rope_raw");
         inline for (@typeInfo(types.Ring).@"struct".field_names) |name| @field(d.ring_fns, name) = try d.dmod.function("tf_q35d_" ++ name);
         d.w = try weights.load(gpa, io, e, dir);
         errdefer d.w.deinit();
@@ -220,44 +219,24 @@ pub const Mtp = struct {
     }
 
     pub fn initializeMemorySizes(d: *Mtp) !void {
-        try weights.validateGeometry(d.e.g);
-        const max_c_int: usize = @intCast(std.math.maxInt(c_int));
-        if (d.capacity == 0 or d.capacity > max_c_int) return error.UnsupportedMtpGeometry;
+        const sizes = try memory.sizes(d.e.g, d.capacity, batched.most, @sizeOf(batched.RingRow));
+        d.ring_bytes = sizes.ring_bytes;
+        d.area_bytes = sizes.area_bytes;
+        d.stream_bytes = sizes.stream_bytes;
+        d.scratch_bytes = sizes.scratch_bytes;
         const hidden_bytes = try weights.checkedMul(d.e.g.hidden, 2);
-        const kv_width = try weights.checkedMul(d.e.g.kv_heads, head_dim);
-        d.ring_bytes = try arrayBytes(try weights.checkedMul(2, d.capacity), kv_width, 2);
-        const aligned_ring = try weights.checkedAligned(d.ring_bytes);
-        d.step_offset = try weights.checkedAligned(try weights.checkedAdd(aligned_ring, hidden_bytes));
-        d.area_bytes = try weights.checkedAdd(d.step_offset, hidden_bytes);
-        d.area_bytes = try weights.checkedAdd(d.area_bytes, try weights.checkedMul(max_lanes, 4));
-        d.stream_bytes = try weights.checkedAdd(d.ring_bytes, try weights.checkedMul(2, hidden_bytes));
-        d.stream_bytes = try weights.checkedAdd(d.stream_bytes, try weights.checkedMul(max_lanes, 4));
-        d.scratch_bytes = try d.layout(false);
+        const target_tap_bytes = try weights.checkedMul(try weights.checkedMul(d.taps().len, d.e.tapRows()), hidden_bytes);
+        d.step_offset = try weights.checkedAligned(try weights.checkedAdd(try weights.checkedAligned(d.ring_bytes), hidden_bytes));
+        d.stream_bytes = try weights.checkedAdd(d.stream_bytes, target_tap_bytes);
     }
 
     /// The scratch rows, measured (nothing assigned) or assigned from the scratch buffer.
     pub fn layout(d: *Mtp, assign: bool) !usize {
-        const g = d.e.g;
-        const R = @import("cuda_mtp_absorb.zig").prompt_kv_tile;
-        const L = max_lanes;
-        const aw = g.attnWidth();
-        const kw = d.kvWidth();
-        const sizes = .{
-            .{ "taps_in", try arrayBytes(R, g.hidden, 2) },                   .{ "hin", try arrayBytes(R, g.hidden, 2) },   .{ "hn", try arrayBytes(R, g.hidden, 2) },                                .{ "emb", try arrayBytes(R, g.hidden, 2) },
-            .{ "en", try arrayBytes(R, g.hidden, 2) },                        .{ "h", try arrayBytes(R, g.hidden, 2) },     .{ "r", try arrayBytes(R, g.hidden, 2) },                                 .{ "x", try arrayBytes(R, g.hidden, 2) },
-            .{ "qraw", try arrayBytes(R, try weights.checkedMul(2, aw), 2) }, .{ "q", try arrayBytes(R, aw, 2) },           .{ "kraw", try arrayBytes(R, kw, 2) },                                    .{ "kb", try arrayBytes(R, kw, 2) },
-            .{ "vb", try arrayBytes(R, kw, 2) },                              .{ "att", try arrayBytes(R, aw, 2) },         .{ "xs", try arrayBytes(R, @max(g.hidden, aw, g.intermediate) / 64, 4) }, .{ "logits", try arrayBytes(L, g.vocab, 2) },
-            .{ "words", try arrayBytes(L, lp_words, 4) },                     .{ "picks", try arrayBytes(L, 1, 4) },        .{ "lane_state", try arrayBytes(L, g.hidden, 2) },                        .{ "lane_k", try arrayBytes(L, kw, 2) },
-            .{ "lane_v", try arrayBytes(L, kw, 2) },                          .{ "anc", try arrayBytes(L, anc_stride, 4) }, .{ "ids", try arrayBytes(absorb_id_rows, 1, 4) },                         .{ "tok", try arrayBytes(L, 1, 4) },
-            .{ "rules", try arrayBytes(L, @sizeOf(cuda.sample.Rule), 1) },    .{ "meta", try arrayBytes(L, 1, 4) },         .{ "chain_tok", try arrayBytes(L, 1, 4) },                                .{ "tab", try arrayBytes(batched.most, @sizeOf(batched.RingRow), 1) },
+        const scratch_layout = try memory.scratchLayout(d.e.g, batched.most, @sizeOf(batched.RingRow));
+        if (assign) inline for (memory.scratch_fields, 0..) |name, index| {
+            @field(d.*, name) = d.scratch.ptr + scratch_layout.offsets[index];
         };
-        var total: usize = 0;
-        inline for (sizes) |s| {
-            const at = try weights.checkedAligned(total);
-            total = try weights.checkedAdd(at, s[1]);
-            if (assign) @field(d, s[0]) = d.scratch.ptr + at;
-        }
-        return total;
+        return scratch_layout.bytes;
     }
 
     pub fn drop(d: *Mtp, ctx: *Ctx) void {
@@ -343,8 +322,21 @@ pub const Mtp = struct {
 
     /// out = norm(h + r) with w; h takes the sum (r 0: no residual).
     pub fn norm(d: *Mtp, h: u64, r: u64, w: u64, out: u64, rows: usize) !void {
+        if (d.e.g.exlr8) return d.normWeight(h, r, w, true, out, rows); // EXLR8 keeps raw FP32 norm gains
+        return d.normWeight(h, r, w, false, out, rows);
+    }
+
+    pub fn normWeight(d: *Mtp, h: u64, r: u64, w: u64, raw: bool, out: u64, rows: usize) !void {
         const e = d.e;
-        try e.run(e.fns.norm, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ h, r, w, out, e.g.eps, @as(c_int, @intCast(e.g.hidden)), @as(u64, 0), @as(u64, 0) });
+        try e.run(if (raw) e.fns.norm_shift else e.fns.norm, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ h, r, w, out, e.g.eps, @as(c_int, @intCast(e.g.hidden)), @as(u64, 0), @as(u64, 0) });
+    }
+
+    /// Normalize a tapped target row with the draft's main norm, or the target's final norm.
+    pub fn tapNorm(d: *Mtp, rows: usize) !void {
+        if (d.e.g.exlr8) return d.normWeight(d.taps_in, 0, d.e.final_norm, true, d.hin, rows); // EXLR8 keeps raw gains
+        if (d.w.main_norm) |w| return d.normWeight(d.taps_in, 0, w, d.w.raw.main, d.hin, rows);
+        const e = d.e;
+        try d.normWeight(d.taps_in, 0, e.final_norm, e.g.arith == .sensenova and e.g.bf16, d.hin, rows);
     }
 
     /// q or k heads normed and roped from `src` into `out`, with the target's rope (its YaRN table when it has one).
@@ -378,11 +370,11 @@ pub const Mtp = struct {
         // a tree pass's rows are sibling lanes at one depth, so they share pos0; chained or absorbed rows step by one
         const step: c_int = @intFromBool(pass == .ring);
         try e.embed(ids, d.emb, rows, 0);
-        try d.norm(d.emb, 0, w.norm_e, d.en, rows);
-        try d.norm(hin, 0, w.norm_h, d.hn, rows);
+        try d.normWeight(d.emb, 0, w.norm_e, w.raw.norm_e, d.en, rows);
+        try d.normWeight(hin, 0, w.norm_h, w.raw.norm_h, d.hn, rows);
         try d.proj(w.fc_e, d.en, d.h, rows);
         try d.proj(w.fc_h, d.hn, d.r, rows);
-        try d.norm(d.h, d.r, w.input_norm, d.x, rows);
+        try d.normWeight(d.h, d.r, w.input_norm, w.raw.input, d.x, rows);
         if (!propose) {
             // Prompt cuts that cannot feed a proposal need only build the ring's keys and values.
             try @import("cuda_mtp_absorb.zig").projKv(d, rows);
@@ -402,9 +394,9 @@ pub const Mtp = struct {
             .tree => |anc| try e.run(d.fns.attn_tree, .{ rows, g.q_heads, 1 }, .{ 32, 1, 1 }, .{ d.q, d.qraw, @as(c_int, @intCast(2 * aw)), d.kb, d.vb, d.lane_k, d.lane_v, anc, @as(c_int, anc_stride), d.ringK(ctx), d.ringV(ctx), heads, kvh, cap, begin, @as(c_longlong, @intCast(ctx.end)), d.att }),
         }
         try d.proj(w.o, d.att, d.r, rows);
-        try d.norm(d.h, d.r, w.post_norm, d.x, rows);
+        try d.normWeight(d.h, d.r, w.post_norm, w.raw.post, d.x, rows);
         try d.mlp(d.x, d.r, rows);
-        try d.norm(d.h, d.r, w.norm, d.x, rows);
+        try d.normWeight(d.h, d.r, w.norm, w.raw.norm, d.x, rows);
         if (pass == .ring) try d.putRing(ctx, rows, p0);
     }
 
@@ -513,9 +505,13 @@ pub const Mtp = struct {
 
     // the Drafter contract
 
-    pub fn drafter(d: *Mtp) dr.Drafter {
+    pub const drafter_vtable: dr.Drafter.VTable = blk: {
         const adapter = @import("cuda_mtp_contract.zig").Adapter(Mtp);
-        return .{ .kind = "MTP", .ptr = d, .vtable = &.{ .taps = adapter.taps, .facts = adapter.facts, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+        break :blk .{ .taps = adapter.taps, .facts = adapter.facts, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn };
+    };
+
+    pub fn drafter(d: *Mtp) dr.Drafter {
+        return @import("cuda_prefill_trace.zig").wrapDrafter(d, .{ .kind = "MTP", .ptr = d, .vtable = &drafter_vtable });
     }
 
     fn openFn(p: *anyopaque, s: *Stream) anyerror!void {
@@ -536,6 +532,8 @@ pub const Mtp = struct {
     }
 
     fn absorbFn(p: *anyopaque, items: []const dr.Absorb) anyerror!void {
+        const attribution = if (comptime @import("profile").round_attribution.enabled) @import("cuda").round_attribution.scope(.proposal) else {};
+        defer if (comptime @import("profile").round_attribution.enabled) attribution.end();
         const d: *Mtp = @ptrCast(@alignCast(p));
         const t0 = std.Io.Clock.awake.now(d.io);
         defer timing("mtp absorb", d.io, t0);
@@ -546,6 +544,8 @@ pub const Mtp = struct {
     }
 
     fn holdFn(p: *anyopaque, items: []const dr.Hold) anyerror!void {
+        const attribution = if (comptime @import("profile").round_attribution.enabled) @import("cuda").round_attribution.scope(.proposal_hold) else {};
+        defer if (comptime @import("profile").round_attribution.enabled) attribution.end();
         const d: *Mtp = @ptrCast(@alignCast(p));
         const t0 = std.Io.Clock.awake.now(d.io);
         defer timing("mtp hold", d.io, t0);

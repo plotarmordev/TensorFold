@@ -1,68 +1,12 @@
 //! What a kept state on disk is read under: a checkpoint's files and stamps, the OS build and the chip.
 const std = @import("std");
 const api = @import("engine_api");
+const digests = @import("tensorfold").digest_cache;
 const Allocator = std.mem.Allocator;
-
-/// Prompt-file bytes, config/index bytes and stamps of every indexed or top-level safetensors shard.
-const prompt_files = [_][]const u8{ "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "chat_template.jinja", "chat_template.json" };
-
-/// The tokenizer's and template's bytes: missing optional files leave no entry.
-pub fn promptFiles(h: anytype, a: Allocator, io: std.Io, dir: []const u8) !void {
-    for (prompt_files) |name| {
-        const path = try std.fs.path.join(a, &.{ dir, name });
-        defer a.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 28)) catch |e| switch (e) {
-            error.FileNotFound => continue,
-            else => return e,
-        };
-        defer a.free(bytes);
-        h.update(name);
-        h.update(bytes);
-    }
-}
-
-/// Config/index bytes and every shard stamp, behind the checkpoint's prompt-file identity.
-pub fn checkpoint(h: anytype, a: Allocator, io: std.Io, dir: []const u8) !void {
-    var arena: std.heap.ArenaAllocator = .init(a);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    try promptFiles(h, a, io, dir);
-    var indexed: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |name| {
-        const path = try std.fs.path.join(scratch, &.{ dir, name });
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(1 << 26)) catch |e| switch (e) {
-            error.FileNotFound => continue,
-            else => return e,
-        };
-        h.update(name);
-        h.update(bytes);
-        if (std.mem.eql(u8, name, "model.safetensors.index.json")) {
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, bytes, .{});
-            const map = try @import("checkpoint_config").index.weightMap(parsed);
-            for (map.values()) |value| try indexed.put(scratch, value.string, {});
-        }
-    }
-    var names: std.ArrayList([]const u8) = .empty;
-    try names.appendSlice(scratch, indexed.keys());
-    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
-    defer d.close(io);
-    var it = d.iterate();
-    while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".safetensors"))
-        try names.append(scratch, try scratch.dupe(u8, e.name));
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
-    for (names.items, 0..) |name, i| {
-        if (i > 0 and std.mem.eql(u8, name, names.items[i - 1])) continue;
-        const info = d.statFile(io, name, .{}) catch |e|
-            return if (e == error.FileNotFound and indexed.contains(name)) error.IndexedShardMissing else e;
-        const stamp = [4]i128{ info.size, info.inode, info.mtime.nanoseconds, info.ctime.nanoseconds };
-        h.update(name);
-        h.update(std.mem.sliceAsBytes(&stamp));
-    }
-}
+const checkpoint_files = @import("tensorfold").disk_checkpoint_identity;
+pub const tfq3_table_bytes = checkpoint_files.tfq3_table_bytes;
+pub const promptFiles = checkpoint_files.promptFiles;
+pub const checkpoint = checkpoint_files.checkpoint;
 
 /// This Mac's OS build and chip: a macOS update or another chip can compile a kernel to other bits.
 pub fn machine(h: anytype, chip: []const u8) void {
@@ -152,5 +96,20 @@ pub fn scoped(a: Allocator, io: std.Io, dir: []const u8, legacy: u64) !u64 {
     h.update(std.mem.asBytes(&legacy));
     try checkpoint(&h, arena.allocator(), io, dir);
     try @import("sys").file_identity.current(&h, arena.allocator(), io);
+    return h.final();
+}
+
+/// Stable serving namespaces require verified content; unknown copies can serve with optional state kept cold.
+pub fn scopedVerified(a: Allocator, io: std.Io, dir: []const u8, legacy: u64) !u64 {
+    const root = try digests.environmentRoot(a);
+    defer if (root) |r| a.free(r);
+    return scopedVerifiedWithCache(a, io, dir, legacy, root);
+}
+pub fn scopedVerifiedWithCache(a: Allocator, io: std.Io, dir: []const u8, legacy: u64, root: ?[]const u8) !u64 {
+    var h = std.hash.Wyhash.init(0x70657273);
+    h.update("kept-verified-checkpoint-v2");
+    h.update(std.mem.asBytes(&legacy));
+    try checkpoint_files.checkpointWithCache(&h, a, io, dir, root, true);
+    try @import("sys").file_identity.current(&h, a, io);
     return h.final();
 }

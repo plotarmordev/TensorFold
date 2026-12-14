@@ -34,22 +34,31 @@ pub fn classes(p: *Prompt, m: *Model, rows: usize) !void {
     if (p.r.fsr != null) return error.FsrProfileNeedsActualRoutes;
     const r = p.r;
     const b = &p.b;
+    const s = r.shape;
+    const d = s.hidden;
+    const ew = s.expert_width;
+    const ne = s.experts;
+    const nl = s.routerRows();
+    const topk = s.topk;
+    const slots = s.expertSlots();
+    const nv = s.value_heads;
+    const pre_heads = 2 * s.key_heads + nv;
     const L0 = &m.layers[0];
     const L3 = &m.layers[3];
-    const pairs = rows * 10;
+    const pairs = rows * topk;
     const names = [_][]const u8{ "router", "top-k+offsets+sort", "row gather+scatter", "expert gate+up gathers", "expert act", "expert down gather", "shared expert", "hyper-connection", "DeltaNet in+out projections", "DeltaNet pre", "DeltaNet scan", "DeltaNet post", "attention proj+o", "attention (tensor units)", "hc norms (3)" };
     for (names, 0..) |name, which| {
         const cb = r.queue.commandBuffer();
         r.begin(cb, if (r.serial) .serial else .concurrent);
-        errdefer if (r.fsr != null) r.abort();
-        for (0..48) |_| {
+        errdefer if (r.fsr != null or (r.tp != null and r.tp.?.sync.event != null)) r.abort();
+        for (0..r.shape.layers) |_| {
             switch (which) {
                 0 => {
                     p.bind(p.router_mm, &.{ L0.router, b.mixed });
-                    const rp = [3]i32{ D, 513, @intCast(rows) };
+                    const rp = [3]i32{ @intCast(d), @intCast(nl), @intCast(rows) };
                     r.enc.setBytes(std.mem.asBytes(&rp), 2);
                     r.enc.setBuffer(b.lg.b, b.lg.off, 3);
-                    r.enc.dispatchThreads(mtl.Size.of(((513 + 63) / 64) * 128, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(((nl + 63) / 64) * 128, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
                     p.barrier();
                 },
                 1 => {
@@ -57,7 +66,7 @@ pub fn classes(p: *Prompt, m: *Model, rows: usize) !void {
                     r.enc.dispatchThreads(mtl.Size.of(32, rows, 1), mtl.Size.of(32, 1, 1));
                     p.barrier();
                     p.bind(p.pl[5], &.{ b.cnt, b.off, b.cur });
-                    r.enc.dispatchThreads(mtl.Size.of(512, 1, 1), mtl.Size.of(512, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(ne, 1, 1), mtl.Size.of(ne, 1, 1));
                     p.barrier();
                     p.bind(p.pl[6], &.{ b.pick, b.cur, b.row_of });
                     const np: i32 = @intCast(pairs);
@@ -67,34 +76,34 @@ pub fn classes(p: *Prompt, m: *Model, rows: usize) !void {
                 },
                 2 => {
                     p.bind(p.pl[7], &.{ b.mixed, b.row_of, b.xs });
-                    r.enc.dispatchThreads(mtl.Size.of(D / 8, pairs, 1), mtl.Size.of(64, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(d / 8, pairs, 1), mtl.Size.of(64, 1, 1));
                     p.barrier();
                     p.bind(p.pl[9], &.{ b.ds, b.row_of, b.ydown });
-                    r.enc.dispatchThreads(mtl.Size.of(D / 8, pairs, 1), mtl.Size.of(64, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(d / 8, pairs, 1), mtl.Size.of(64, 1, 1));
                     p.barrier();
                 },
                 3 => {
-                    p.gather(b.xs, L0.ex[0..3], D, 640, pairs, b.g);
-                    p.gather(b.xs, L0.ex[3..6], D, 640, pairs, b.u);
+                    p.gather(b.xs, L0.ex[0..3], d, ew, pairs, b.g);
+                    p.gather(b.xs, L0.ex[3..6], d, ew, pairs, b.u);
                 },
                 4 => {
                     p.bind(p.pl[8], &.{ b.g, b.u, b.a });
-                    r.enc.dispatchThreads(mtl.Size.of(pairs * 640, 1, 1), mtl.Size.of(256, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(pairs * ew, 1, 1), mtl.Size.of(256, 1, 1));
                     p.barrier();
                 },
-                5 => p.gather(b.a, L0.ex[12..15], 640, D, pairs, b.ds),
+                5 => p.gather(b.a, L0.ex[12..15], ew, d, pairs, b.ds),
                 6 => {
-                    p.qmm(b.mixed, .{ L0.ex[6], L0.ex[7], L0.ex[8] }, D, 640, rows, b.sg, 0);
-                    p.qmm(b.mixed, .{ L0.ex[9], L0.ex[10], L0.ex[11] }, D, 640, rows, b.su, 0);
+                    p.qmm(b.mixed, .{ L0.ex[6], L0.ex[7], L0.ex[8] }, d, ew, rows, b.sg, 0);
+                    p.qmm(b.mixed, .{ L0.ex[9], L0.ex[10], L0.ex[11] }, d, ew, rows, b.su, 0);
                     p.bind(p.pl[8], &.{ b.sg, b.su, b.sa });
-                    r.enc.dispatchThreads(mtl.Size.of(rows * 640, 1, 1), mtl.Size.of(256, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(rows * ew, 1, 1), mtl.Size.of(256, 1, 1));
                     p.barrier();
-                    p.qmm(b.sa, .{ L0.ex[15], L0.ex[16], L0.ex[17] }, 640, D, rows, .{ .b = b.ydown.b, .off = 10 * D * 2 }, 11 * D);
+                    p.qmm(b.sa, .{ L0.ex[15], L0.ex[16], L0.ex[17] }, ew, d, rows, .{ .b = b.ydown.b, .off = topk * d * 2 }, slots * d);
                 },
                 7 => p.hc(m, b.h[0], L0.ahc, rows, b.inj_a),
                 8 => {
-                    p.qmm(b.mixed, p.proj[0], D, 16480, rows, b.p, 0);
-                    p.qmm(b.gout, p.out[0], 6144, D, rows, b.branch, 0);
+                    p.qmm(b.mixed, p.proj[0], d, s.gdnProjWidth(), rows, b.p, 0);
+                    p.qmm(b.gout, p.out[0], s.valueWidth(), d, rows, b.branch, 0);
                 },
                 9, 10, 11 => {
                     const ri: i32 = @intCast(rows);
@@ -103,23 +112,23 @@ pub fn classes(p: *Prompt, m: *Model, rows: usize) !void {
                         r.enc.setBytes(std.mem.asBytes(&ri), 5);
                         for ([_]Buf{ b.qn, b.kn, b.v, b.gg, b.beta, L0.cs[1] }, 6..) |bb, j| r.enc.setBuffer(bb.b, bb.off, j);
                         p.bindMarks(m, @splat(0), 0, 12, 13, false);
-                        r.enc.dispatchThreads(mtl.Size.of(80 * 128, rows, 1), mtl.Size.of(128, 1, 1));
+                        r.enc.dispatchThreads(mtl.Size.of(pre_heads * 128, rows, 1), mtl.Size.of(128, 1, 1));
                     } else if (which == 10) {
                         p.bind(p.pl[if (p.scan4) 14 else 12], &.{ b.qn, b.kn, b.v, b.gg, b.beta, L0.so[0] });
                         r.enc.setBytes(std.mem.asBytes(&ri), 6);
                         r.enc.setBuffer(b.ys.b, b.ys.off, 7);
                         r.enc.setBuffer(L0.so[1].b, L0.so[1].off, 8);
                         p.bindMarks(m, @splat(0), 0, 9, 10, true);
-                        if (p.scan4) r.enc.dispatchThreads(mtl.Size.of(48 * 4 * 256, 1, 1), mtl.Size.of(256, 1, 1)) else r.enc.dispatchThreads(mtl.Size.of(48 * 4 * 1024, 1, 1), mtl.Size.of(1024, 1, 1));
+                        if (p.scan4) r.enc.dispatchThreads(mtl.Size.of(nv * 4 * 256, 1, 1), mtl.Size.of(256, 1, 1)) else r.enc.dispatchThreads(mtl.Size.of(nv * 4 * 1024, 1, 1), mtl.Size.of(1024, 1, 1));
                     } else {
                         p.bind(p.pl[13], &.{ b.ys, b.p, L0.norm, m.t.eps, b.gout });
-                        r.enc.dispatchThreads(mtl.Size.of(48 * 128, rows, 1), mtl.Size.of(128, 1, 1));
+                        r.enc.dispatchThreads(mtl.Size.of(nv * 128, rows, 1), mtl.Size.of(128, 1, 1));
                     }
                     p.barrier();
                 },
                 12 => {
-                    p.qmm(b.mixed, p.proj[3], D, 13952, rows, b.p, 0);
-                    p.qmm(b.aout, p.out[3], 6144, D, rows, b.branch, 0);
+                    p.qmm(b.mixed, p.proj[3], d, s.attnProjWidth(), rows, b.p, 0);
+                    p.qmm(b.aout, p.out[3], s.attnWidth(), d, rows, b.branch, 0);
                 },
                 13 => {
                     p.bind(p.attn256, &.{ b.q, L3.keys, L3.vals, b.p });
@@ -127,7 +136,7 @@ pub fn classes(p: *Prompt, m: *Model, rows: usize) !void {
                     r.enc.setBytes(std.mem.asBytes(&ap), 4);
                     r.enc.setBuffer(m.t.scale.b, m.t.scale.off, 5);
                     r.enc.setBuffer(b.aout.b, b.aout.off, 6);
-                    r.enc.dispatchThreads(mtl.Size.of(((rows + 63) / 64) * 128, 24, 1), mtl.Size.of(128, 1, 1));
+                    r.enc.dispatchThreads(mtl.Size.of(((rows + 63) / 64) * 128, s.heads, 1), mtl.Size.of(128, 1, 1));
                     p.barrier();
                 },
                 14 => {
@@ -164,6 +173,8 @@ pub fn chunkMarked(ps: []const *Prompt, m: *Model, gpa: std.mem.Allocator, token
     if (marks.len > MARKS or (marks.len > 0 and m.marks == null)) return error.Marks;
     if (N == 0 or N > segments.MAX) return error.Segments;
     const r = ps[0].r;
+    if (r.tp) |t| try t.sync.check();
+    if (r.tp != null and r.tp.?.sync.event != null and N != 1) return error.TpSyncSegmentsUnsupported;
     const n = tokens.len;
     if (n < N or n > N * PMAX) return error.ChunkSize;
     const a = m.state;
@@ -186,25 +197,31 @@ pub fn chunkMarked(ps: []const *Prompt, m: *Model, gpa: std.mem.Allocator, token
             segs[k].mk[j] = @intCast(mk - at);
         };
     }
+    const wide = r.shape.wide();
     const cin_old = m.ple.cin.b.contents()[m.ple.cin.off..];
-    @memcpy(ps[0].b.cin.b.contents()[0 .. PLE_TAIL * WIDE * 2], cin_old[0 .. PLE_TAIL * WIDE * 2]);
+    @memcpy(ps[0].b.cin.b.contents()[0 .. PLE_TAIL * wide * 2], cin_old[0 .. PLE_TAIL * wide * 2]);
     var hooks: Hooks = .{ .m = m, .segs = segs[0..N] };
-    if (r.fsr != null) try @import("fsr_prompt.zig").run(m, segs[0..N]) else m.gpu_seconds += try segments.run(r.device, queues[0..N], LAYERS, if (r.serial) .serial else .concurrent, &hooks);
+    if (r.tp != null and r.tp.?.sync.event != null) {
+        m.gpu_seconds += try @import("tp_sync_prompt.zig").run(r, &hooks, r.shape.layers);
+    } else if (r.fsr != null) try @import("fsr_prompt.zig").run(m, segs[0..N]) else m.gpu_seconds += try segments.run(r.device, queues[0..N], r.shape.layers, if (r.serial) .serial else .concurrent, &hooks);
+    if (m.ane) |sh| try sh.drain(); // the chunk's handoff buffers and its ANE worker's results
     if (ps[0].wide) |wd| try wd.check(); // a weight the load left out of the width table fails the pass
     const sl = &segs[N - 1];
     m.state = if (N % 2 == 0) a else 1 - a; // each segment flipped it once
     m.state_row = 0;
     m.pos += n;
-    @memcpy(cin_old[0 .. PLE_TAIL * WIDE * 2], sl.p.b.cin.b.contents()[sl.rows * WIDE * 2 .. (sl.rows + PLE_TAIL) * WIDE * 2]);
+    @memcpy(cin_old[0 .. PLE_TAIL * wide * 2], sl.p.b.cin.b.contents()[sl.rows * wide * 2 .. (sl.rows + PLE_TAIL) * wide * 2]);
     for (tokens) |tok| m.ple.hist = .{ m.ple.hist[1], tok };
     return m.t.picks.b.slice(u32, 1)[0];
 }
 
 pub fn chunkPair(p: *Prompt, m: *Model, gpa: std.mem.Allocator, tokens: []const u32, tp: *Tp2, marks: []const u32) !u32 {
     const r = p.r;
+    if (r.tp) |t| try t.sync.check();
     const n = tokens.len;
     if (n < 2 or n > 2 * PMAX) return error.ChunkSize;
     if (marks.len > MARKS or (marks.len > 0 and m.marks == null)) return error.Marks;
+    if (!Model.inVocab(tokens)) return error.TokenOutsideVocabulary; // both Macs refuse the same call: each preps half
     const k: usize = tp.rank;
     const a = m.state;
     const at = segments.start(n, 2, k);
@@ -224,7 +241,7 @@ pub fn chunkPair(p: *Prompt, m: *Model, gpa: std.mem.Allocator, tokens: []const 
     if (k == 0) @memcpy(p.b.cin.b.contents()[0 .. PLE_TAIL * WIDE * 2], cin_old[0 .. PLE_TAIL * WIDE * 2]);
     var hooks: Hooks = .{ .m = m, .segs = &segs, .pair = &pr };
     if (tp.trace) std.debug.print("TP rank{d} chunk {d}: rows {d} at {d} (pos {d}), state slot {d}\n", .{ k, pr.call, rows, at, m.pos + at, a });
-    m.gpu_seconds += try segments.run(r.device, &.{r.queue}, LAYERS, if (r.serial) .serial else .concurrent, &hooks);
+    m.gpu_seconds += if (tp.sync.event != null) try @import("tp_sync_prompt.zig").run(r, &hooks, LAYERS) else try segments.run(r.device, &.{r.queue}, LAYERS, if (r.serial) .serial else .concurrent, &hooks);
     if (tp.trace) std.debug.print("TP rank{d} chunk {d}: GPU done, gave_up {d}\n", .{ k, pr.call, tp.gaveUp() });
     const t = &m.t;
     var pick: u32 = undefined;
@@ -260,7 +277,7 @@ pub fn chunkPair(p: *Prompt, m: *Model, gpa: std.mem.Allocator, tokens: []const 
         const pos1 = m.pos + rows0;
         const cb = r.queue.commandBuffer();
         r.begin(cb, if (r.serial) .serial else .concurrent);
-        errdefer if (r.fsr != null) r.abort();
+        errdefer if (r.fsr != null or (r.tp != null and r.tp.?.sync.event != null)) r.abort();
         for (0..LAYERS) |i| {
             const L = &m.layers[i];
             const slot = tpm.layerSlot(i);
@@ -307,7 +324,7 @@ pub fn pairMtp(p: *Prompt, m: *Model, tp: *Tp2, mine: [2]usize, theirs: [2]usize
     const w = tp.window();
     const cb = r.queue.commandBuffer();
     r.begin(cb, if (r.serial) .serial else .concurrent);
-    errdefer if (r.fsr != null) r.abort();
+    errdefer if (r.fsr != null or (r.tp != null and r.tp.?.sync.event != null)) r.abort();
     for (0..2) |hd| {
         p.copyWords(.{ .b = w, .off = tpm.MTP + hd * tpm.KV_HEAD }, .{ .b = h.keys.b, .off = h.keys.off + (hd * m.cap + theirs[0]) * 512 }, theirs[1] * 128);
         p.copyWords(.{ .b = w, .off = tpm.MTP + (2 + hd) * tpm.KV_HEAD }, .{ .b = h.vals.b, .off = h.vals.off + (hd * m.cap + theirs[0]) * 512 }, theirs[1] * 128);
@@ -331,7 +348,7 @@ pub fn mtpKeys(p: *Prompt, m: *Model, start: usize, nexts: []const u32, streams:
     b.n_add.b.slice(u32, 1)[0] = @intCast(n * WIDE);
     const cb = r.queue.commandBuffer();
     r.begin(cb, if (r.serial) .serial else .concurrent);
-    errdefer if (r.fsr != null) r.abort();
+    errdefer if (r.fsr != null or (r.tp != null and r.tp.?.sync.event != null)) r.abort();
     var ce: [2]variants.Const = undefined;
     try r.callRows("mtp:qa_embed_rows@embed", n, &.{ b.mids, m.embed[0], m.embed[1], m.embed[2] }, &.{b.emb}, try variants.oneRow(r, "mtp:qa_embed_rows@embed", variants.width(&ce, "BITS", "GS", m.embed_w)));
     try r.callRows("mtp:q4_rms_rows@mtp.enorm", n, &.{ b.emb, h.enorm, t.eps }, &.{b.branch}, null);

@@ -108,6 +108,7 @@ pub fn factsFor(at: Setup, drafting: bool, drafts: u8, c: *const costs.Costs) la
         .window_costs = c.window[0..c.windows],
         .shared_costs = c.shared[0..c.shareds],
         .mtp_step_ms = c.step_ms,
+        .shared_heads = c.windows > 0 or c.shareds > 0, // untimed: shared rounds would draft at the widest grant
     };
 }
 
@@ -199,7 +200,9 @@ pub const Hip = struct {
     pub fn facts(h: *const Hip) lanes.Model {
         const e = h.e;
         const drafting = h.head != null and e.o.policy.mtp.drafts > 0;
-        return factsFor(.{ .window = e.window, .rows = e.plan.rows, .slots = e.plan.slots }, drafting, e.o.policy.mtp.drafts, &h.costs);
+        var facts_ = factsFor(.{ .window = e.window, .rows = e.plan.rows, .slots = e.plan.slots }, drafting, e.o.policy.mtp.drafts, &h.costs);
+        if (drafting) facts_.draft_kv = .{ .bytes = e.pool.keys[e.mtp_slot].len + e.pool.values[e.mtp_slot].len, .dtype = if (e.act == .bf16) .bf16 else .f16, .scope = .rank };
+        return facts_;
     }
 
     pub fn drawer(h: *Hip) *draw.Drawer {

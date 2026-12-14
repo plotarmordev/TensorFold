@@ -26,12 +26,29 @@ function repoDir(repo) {
   return path.join(hub(), `models--${owner}--${name}`)
 }
 
+// The engine's own snapshot rule, as zig/src/cli/hub.zig cachedSnapshot: refs/main's revision when that
+// snapshot is on disk, else the newest snapshot directory holding a config.json.
 function snapshot(repo) {
+  const root = repoDir(repo)
   try {
-    const ref = readFileSync(path.join(repoDir(repo), 'refs', 'main'), 'utf8').trim()
-    const dir = path.join(repoDir(repo), 'snapshots', ref)
-    return existsSync(path.join(dir, 'config.json')) ? dir : null
-  } catch { return null }
+    const ref = readFileSync(path.join(root, 'refs', 'main'), 'utf8').trim()
+    if (/^[0-9a-fA-F]{40}$/.test(ref)) {
+      const dir = path.join(root, 'snapshots', ref)
+      if (existsSync(path.join(dir, 'config.json'))) return dir
+    }
+  } catch { /* no usable ref */ }
+  const snapshots = path.join(root, 'snapshots')
+  let newest = null
+  let newestMtime = -1
+  try {
+    for (const name of readdirSync(snapshots)) {
+      const dir = path.join(snapshots, name)
+      if (!existsSync(path.join(dir, 'config.json'))) continue
+      const mtime = statSync(dir).mtimeMs
+      if (mtime > newestMtime) { newestMtime = mtime; newest = dir }
+    }
+  } catch { /* no snapshots folder */ }
+  return newest
 }
 
 function record(entry) {
@@ -73,7 +90,12 @@ function infoCommand(repo) {
   console.log(config.quantization ? `format: ${config.quantization.bits}-bit, group ${config.quantization.group_size}` : 'format: full precision')
   if (config.max_position_embeddings) console.log(`context: ${config.max_position_embeddings}`)
   console.log(`weights: ${(weights / gib).toFixed(2)} GiB (${weights} bytes)`)
-  console.log(`memory floor: ${((weights + 2 * gib) / gib).toFixed(2)} GiB (weights plus a 2.00 GiB runtime margin)`)
+  // FAKE_INFO_BUDGET prints engine 1.3.0's startup budget instead of the memory floor.
+  if (env.FAKE_INFO_BUDGET) {
+    console.log(`startup budget: ${((weights + 2 * gib) / gib).toFixed(2)} GiB at --context ${config.max_position_embeddings ?? 32768}: weights, 2 streams of KV and state, 512-row prompt scratch (no drafter or images)`)
+  } else {
+    console.log(`memory floor: ${((weights + 2 * gib) / gib).toFixed(2)} GiB (weights plus a 2.00 GiB runtime margin)`)
+  }
   return 0
 }
 
@@ -144,7 +166,7 @@ async function serveCommand(args) {
   if (graphFile && existsSync(graphFile)) graph = { ...graph, ...JSON.parse(readFileSync(graphFile, 'utf8')) }
   const saveGraph = () => { if (graphFile) writeFileSync(graphFile, JSON.stringify(graph), { mode: 0o600 }) }
   let learning = false
-  record({ kind: 'serve', args, pid: process.pid, hasKey: keys.length > 0, noUpdateCheck: env.TENSORFOLD_NO_UPDATE_CHECK ?? null, hubCache: env.HF_HUB_CACHE ?? null, advancedEnv: Object.fromEntries(['GLM_LOAD_LIMIT_GB', 'FLASHNEXT_LOAD_LIMIT_GB'].filter((k) => k in env).map((k) => [k, env[k]])), secretEnv: Object.keys(env).filter((k) => /API_KEY|TOKEN|SECRET/.test(k) && k !== 'TENSORFOLD_API_KEY') })
+  record({ kind: 'serve', args, pid: process.pid, hasKey: keys.length > 0, noUpdateCheck: env.TENSORFOLD_NO_UPDATE_CHECK ?? null, hubCache: env.HF_HUB_CACHE ?? null, advancedEnv: Object.fromEntries(['GLM_LOAD_LIMIT_GB', 'FLASHNEXT_LOAD_LIMIT_GB'].filter((k) => k in env).map((k) => [k, env[k]])), requestLog: env.TENSORFOLD_REQUEST_LOG ?? null, secretEnv: Object.keys(env).filter((k) => /API_KEY|TOKEN|SECRET/.test(k) && k !== 'TENSORFOLD_API_KEY') })
   console.error(`[tensorfold] loading ${model}`)
   await sleep(Number(env.FAKE_SERVE_LOAD_MS ?? 50))
   if (env.FAKE_SERVE_FAIL || env.FAKE_SERVE_FAIL_MODEL === name) { console.error(`tensorfold: ${env.FAKE_SERVE_FAIL}`); process.exit(1) }
@@ -196,6 +218,17 @@ async function serveCommand(args) {
     }
     if (req.method === 'POST' && req.url === '/tokenize') {
       record({ kind: 'tokenize' })
+      // Deterministic /tokenize fates for the startup probes, fired on the request itself.
+      if (env.FAKE_TOKENIZE_PARTIAL) {
+        // Put the headers and a partial body on the wire first (write callback = flushed), then
+        // drop the socket: the client sees an incomplete response, not a bare connection reset.
+        res.flushHeaders()
+        res.write('{"count":1,"max_model_l', () => {
+          setTimeout(() => { res.socket?.destroy(); process.exit(1) }, 25)
+        })
+        return
+      }
+      if (env.FAKE_TOKENIZE_STALL) return // never answer: the request must time out or abort
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ count: 1, max_model_len: context, tokens: [1] }))
       return
@@ -235,7 +268,7 @@ async function serveCommand(args) {
 
 const [command, ...rest] = argv
 if (command === '--version') console.log(`tensorfold-native ${env.FAKE_ENGINE_VERSION ?? '1.0.7'}`)
-else if (command === 'capabilities' && rest[0] === '--json') console.log(JSON.stringify({ schema: 1, engine: 'zig', version: '1.0.7', chip: 'Apple M5 Max', backends: ['mlx'], families: { qwen3_5: ['mlx-q4g64'], nemotron_h: ['mlx-q4g64'], ...Object.fromEntries(EXTRA_FAMILIES.map(([type]) => [type, ['mlx-q4g64']])) }, serve: { flags: { ...(env.FAKE_ENGINE_CORTHEON ? { '--cortheon': {} } : {}), ...(env.FAKE_ENGINE_LEARNING ? { '--slide': {}, '--slide-graph': {} } : {}), '--host': {}, '--port': {}, '--drafter': {} } }, env: ['TENSORFOLD_API_KEY', 'TENSORFOLD_NO_LIVE', 'TENSORFOLD_SEED_SALT', 'TENSORFOLD_REQUEST_LOG', 'TENSORFOLD_NO_UPDATE_CHECK', 'HF_HOME', 'HF_HUB_CACHE', 'HF_HUB_OFFLINE', 'BRAVE_SEARCH_API_KEY'] }))
+else if (command === 'capabilities' && rest[0] === '--json') console.log(JSON.stringify({ schema: 1, engine: 'zig', version: '1.0.7', chip: 'Apple M5 Max', backends: ['mlx'], families: { qwen3_5: ['mlx-q4g64'], nemotron_h: ['mlx-q4g64'], ...Object.fromEntries(EXTRA_FAMILIES.map(([type]) => [type, ['mlx-q4g64']])) }, serve: { flags: { ...(env.FAKE_ENGINE_CORTHEON ? { '--cortheon': {} } : {}), ...(env.FAKE_ENGINE_LEARNING ? { '--slide': {}, '--slide-graph': {} } : {}), ...(env.FAKE_ENGINE_GLP ? { '--glp': {}, '--glp-alpha': {} } : {}), '--host': {}, '--port': {}, '--drafter': {} } }, env: ['TENSORFOLD_API_KEY', 'TENSORFOLD_NO_LIVE', 'TENSORFOLD_SEED_SALT', 'TENSORFOLD_REQUEST_LOG', 'TENSORFOLD_NO_UPDATE_CHECK', 'HF_HOME', 'HF_HUB_CACHE', 'HF_HUB_OFFLINE', 'BRAVE_SEARCH_API_KEY'] }))
 else if (command === 'models') process.exitCode = modelsCommand()
 else if (command === 'info') process.exitCode = infoCommand(rest[0])
 else if (command === 'pull') process.exitCode = await pullCommand(rest[0])

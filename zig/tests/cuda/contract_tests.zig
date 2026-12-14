@@ -3,9 +3,9 @@ const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
 const nemotron = @import("nemotron");
-const options = @import("contract_options");
 const check = @import("check.zig");
 const rows_k = @import("contract_rows.zig");
+const dense_rows_k = @import("contract_dense_rows.zig");
 const tail_k = @import("contract_norms_tail.zig");
 const tiles_k = @import("contract_rms_tiles.zig");
 const dory_k = @import("contract_dory.zig");
@@ -15,6 +15,7 @@ const glm_router_k = @import("contract_glm_router.zig");
 const mm_k = @import("contract_mm.zig");
 const prefill_many_k = @import("contract_qmm_prefill_many.zig");
 const prefill_tile22_k = @import("contract_qmm_prefill_tile22.zig");
+const prefill_stages2_k = @import("contract_qmm_prefill_stages2.zig");
 const mx_k = @import("contract_mxfp8.zig");
 const half_k = @import("contract_lane_half.zig");
 const wide_k = @import("contract_projection_f32.zig");
@@ -25,14 +26,7 @@ const hcmix_k = @import("contract_hc_mix.zig");
 const utility_k = @import("contract_utility.zig");
 const best_k = @import("contract_row_best.zig");
 const qsa_k = @import("contract_qsa_select.zig");
-const h3_k = @import("contract_h3.zig");
-const h3_prep = @import("contract_h3_prep.zig");
-const h3_topk_k = @import("contract_h3_topk.zig");
-const h3_int8_k = @import("contract_h3_int8.zig");
-const h3_fp4_k = @import("contract_h3_fp4.zig");
-const h3d_k = @import("contract_h3_image_decoder.zig");
-const h3p_k = @import("contract_h3_image_prompt.zig");
-const h3m_k = @import("contract_h3_image_modulation.zig");
+const h3_register = @import("contract_h3_register.zig");
 const drama3_k = @import("contract_drama3.zig");
 const ck_k = @import("contract_ck.zig");
 const q35_bf16_k = @import("contract_qwen_bf16.zig");
@@ -43,7 +37,6 @@ const latent_k = @import("contract_latent.zig");
 const vit_k = @import("contract_vit_glue.zig");
 const act_round_k = @import("contract_act_round.zig");
 const ple_k = @import("contract_ple.zig");
-const f32w_k = @import("contract_glm_f32w.zig");
 const w4a8_k = @import("contract_w4a8.zig");
 const round_k = @import("contract_tree_round.zig");
 const act_k = @import("contract_act.zig");
@@ -67,42 +60,26 @@ const route_k = @import("contract_route_rows.zig");
 const fexp_k = @import("contract_flashnext_fexp.zig");
 const fn_groups_k = @import("contract_flashnext_groups.zig");
 const q35_contiguous = @import("contract_q35_contiguous.zig");
-const contract = core.contract;
-const g = contract.gates;
+const g = core.contract.gates;
 const kk = cuda.kernels;
-
-/// The first form of each distinct kernel symbol, so every kernel gets exactly one planted control.
-fn firstPerSymbol(comptime K: type) []const K.Which {
-    comptime {
-        var out: []const K.Which = &.{};
-        outer: for (std.enums.values(K.Which)) |w| {
-            for (out) |o| if (std.mem.eql(u8, K.symbol(o), K.symbol(w))) continue :outer;
-            out = out ++ .{w};
-        }
-        return out;
-    }
-}
-
 const images = struct {
     pub const controls align(16) = @embedFile("fatbin_contract_controls").*;
-    pub const h3 align(16) = @embedFile("fatbin_h3").*;
-    pub const h3_image_decoder align(16) = @embedFile("fatbin_h3_image_decoder").*;
-    pub const h3_image_prompt align(16) = @embedFile("fatbin_h3_image_prompt").*;
-    pub const h3_image_modulation align(16) = @embedFile("fatbin_h3_image_modulation").*;
 };
-
-/// Gates 1-4 on every registered CUDA kernel and each control at its own gate, then gate 5; `only`: contract_after.zig.
-pub fn run(gpu: check.Gpu, only: []const []const u8) !void {
+/// Gates 1-4 on every registered CUDA kernel and each control at its own gate, then gate 5; `args`: contract_shard.zig.
+pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
+    const opt = try @import("contract_shard.zig").parse(gpu.gpa, args);
+    defer opt.deinit(gpu.gpa);
+    if (try gpu.ctx.capability() == 70) return @import("contract_volta.zig").run(gpu, opt);
     var t0: i96 = undefined;
-    const t = try registered(gpu, only, &t0);
-    try @import("contract_finish.zig").run(gpu, only, t, t0);
+    var listed: usize = undefined;
+    const t = try registered(gpu, opt, &t0, &listed);
+    try @import("contract_finish.zig").run(gpu, opt, t, listed, t0);
 }
-
 // The registered owners and modules end here, before the standalone suites allocate their working sets.
-fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
+fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i96, listed: *usize) !g.Tally {
     const a = gpu.gpa;
     if (!kk.available) return error.BuiltWithoutKernels;
-    if (!options.controls) {
+    if (!@import("contract_options").controls) {
         std.debug.print("FAIL kernel-contract: the controls are built only with -Dnvcc; without them no gate is proven\n", .{});
         return error.TestFailed;
     }
@@ -129,10 +106,18 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     defer lane.unload();
     var lane_reduce = try cuda.qmmf.Lane.load(gpu.d, 8); // no clusters: the slices meet in reduce_kernel
     defer lane_reduce.unload();
+    var sk1 = try @import("contract_qmmf_sk1.zig").Registrations.init(gpu, s, lane, &prompt);
+    defer sk1.deinit();
+    var prefill_v2 = try @import("contract_nvfp4_prefill.zig").Registrations.init(gpu, s, &prompt);
+    defer prefill_v2.deinit();
     var rank_sum = try cuda.rank_scatter.RankScatter.load(gpu.d);
     defer rank_sum.unload();
     var kernels: std.ArrayList(g.Kernel) = .empty;
     defer kernels.deinit(a);
+    try sk1.append(a, &kernels);
+    try prefill_v2.append(a, &kernels);
+    const exact_tiles = try @import("contract_qmmf_exact.zig").Registrations.create(a, gpu, s, lane, cap, &kernels);
+    defer exact_tiles.destroy(a);
     var vit = try cuda.vit.Kernels.load(gpu.d);
     defer vit.unload();
     var glue: [12]vit_k.Glue = undefined;
@@ -163,6 +148,14 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     for (&w4a8_cases, w4a8_configs) |*case, cfg| case.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = cfg.kind, .fault = cfg.fault, .kernels = w4a8_fns, .arena = .init(a) };
     defer for (&w4a8_cases) |*case| case.deinit();
     for (&w4a8_cases) |*case| try kernels.append(a, case.kernel());
+    var w4a8_tiled = w4a8_fns;
+    w4a8_tiled.smaller_tiles = true;
+    w4a8_tiled.sms = sms;
+    const w4a8_tile_kinds = [_]w4a8_k.Kind{ .prefill_m64, .prefill_m32, .prefill_m16 };
+    var w4a8_tile_cases: [2 * w4a8_tile_kinds.len]w4a8_k.Case = undefined;
+    for (&w4a8_tile_cases, 0..) |*case, i| case.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = w4a8_tile_kinds[i % w4a8_tile_kinds.len], .fault = if (i < w4a8_tile_kinds.len) .none else .short_k, .kernels = w4a8_tiled, .arena = .init(a) };
+    defer for (&w4a8_tile_cases) |*case| case.deinit();
+    for (&w4a8_tile_cases) |*case| try kernels.append(a, case.kernel());
     var q35_bf16 = try cuda.qwen35_bf16_rows.Kernels.load(gpu.d);
     defer q35_bf16.unload();
     const Q35Bf16Case = q35_bf16_k.Case(@TypeOf(q35_bf16));
@@ -247,6 +240,9 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     var prefill_tile22 = prefill_tile22_k.Registrations.init(gpu, s, &affine4);
     defer prefill_tile22.deinit();
     try prefill_tile22.append(cap, a, &kernels);
+    var prefill_stages2 = prefill_stages2_k.Registrations.init(gpu, s, &affine4, mods[2]);
+    defer prefill_stages2.deinit();
+    try prefill_stages2.append(cap, a, &kernels);
     var mx = [_]mx_k.Product{
         .{ .rig = .{ .gpu = gpu, .s = s }, .lane = &lane, .clusters = true },
         .{ .rig = .{ .gpu = gpu, .s = s }, .lane = &lane_reduce, .clusters = false },
@@ -275,6 +271,8 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     for ([_]cuda.qmmf.Mode{ .fp8, .bf16, .bf16 }, [_]cuda.qmmf.Out{ .bf16, .bf16, .f32 }, narrow[narrow.len - 3 ..]) |mode, out, *m| m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .lane = &lane, .mode = mode, .clusters = true, .out_kind = out, .prompt = &prompt };
     defer for (&narrow) |*m| m.deinit();
     for (&narrow) |*m| try kernels.append(a, m.kernel());
+    var smallm = try @import("contract_prompt16_smallm.zig").Smallm.init(a, &kernels, cap, sms, gpu, s, &lane, &prompt, mods[5]);
+    defer smallm.deinit();
     var rank = rank_k.Rank{ .rig = .{ .gpu = gpu, .s = s }, .sum = &rank_sum };
     defer rank.deinit();
     try kernels.append(a, rank.kernel());
@@ -291,7 +289,7 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     }
     defer for (&writebacks) |*w| w.deinit();
     for (&writebacks) |*w| try kernels.append(a, w.kernel());
-    var hcnorms: [2]hcnorm_k.Normalize = undefined;
+    var hcnorms: [std.enums.values(hcnorm_k.Kind).len]hcnorm_k.Normalize = undefined;
     for (std.enums.values(hcnorm_k.Kind), &hcnorms) |kind, *x| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = kind, .cols_fn = try hc.function("fn_hc_normalize_cols"), .old_fn = try hc.function("fn_hc_normalize") };
     defer for (&hcnorms) |*x| x.deinit();
     for (&hcnorms) |*x| try kernels.append(a, x.kernel());
@@ -323,70 +321,9 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
         selection.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = try batch.function("fn_qsa_select"), .padded = padded };
     defer for (&selections) |*selection| selection.deinit();
     for (&selections) |*selection| try kernels.append(a, selection.kernel());
-    var h3_mod = try cuda.Module.load(gpu.d, &images.h3);
-    defer h3_mod.unload();
-    const h3_which = comptime std.enums.values(h3_k.Which);
-    var h3_list: [h3_which.len]h3_k.H3 = undefined;
-    for (h3_which, &h3_list) |w, *m| {
-        const f = try h3_mod.function(h3_k.symbol(w));
-        if (w == .attention) try f.allowDynamicShared(h3_prep.attention_shared);
-        m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .which = w, .f = f, .arena = std.heap.ArenaAllocator.init(a) };
-    }
-    defer for (&h3_list) |*m| m.deinit();
-    for (&h3_list) |*m| try kernels.append(a, m.kernel());
-    var h3_topk = h3_topk_k.TopK{ .rig = .{ .gpu = gpu, .s = s }, .f = try h3_mod.function("h3_topk") };
-    defer h3_topk.deinit();
-    try kernels.append(a, h3_topk.kernel());
-    var h3_quantize = h3_int8_k.Quantize{ .rig = .{ .gpu = gpu, .s = s }, .f = try h3_mod.function("h3_quantize"), .arena = std.heap.ArenaAllocator.init(a) };
-    defer h3_quantize.deinit();
-    try kernels.append(a, h3_quantize.kernel());
-    var h3_fp4 = h3_fp4_k.Quantize{ .rig = .{ .gpu = gpu, .s = s }, .f = try h3_mod.function("h3_quantize_fp4"), .arena = std.heap.ArenaAllocator.init(a) };
-    defer h3_fp4.deinit();
-    try kernels.append(a, h3_fp4.kernel());
-    // the TMA products' encoder needs sm_90+; contract them on GB10 only: the plain product, fc1's
-    // SwiGLU epilogue against the plain product then h3_swiglu, the fused heads, and the fused heads
-    // with one output word flipped
-    var h3_tma: [4]h3_int8_k.GemmTma = undefined;
-    const h3_tma_live = cap == 121;
-    if (h3_tma_live) for (&h3_tma, [_]h3_int8_k.Mode{ .plain, .swiglu, .heads, .heads }, 0..) |*t, mode, i| {
-        t.* = .{ .rig = .{ .gpu = gpu, .s = s }, .mode = mode, .mod = h3_mod, .planted = i == 3, .enc = try h3_int8_k.encoder(gpu.d), .arena = std.heap.ArenaAllocator.init(a) };
-    };
-    defer if (h3_tma_live) for (&h3_tma) |*t| t.deinit();
-    if (h3_tma_live) for (&h3_tma) |*t| try kernels.append(a, t.kernel());
-    var h3d_mod = try cuda.Module.load(gpu.d, &images.h3_image_decoder);
-    defer h3d_mod.unload();
-    const h3d_which = comptime std.enums.values(h3d_k.Which);
-    const h3d_planted = firstPerSymbol(h3d_k);
-    var h3d_list: [h3d_which.len + h3d_planted.len]h3d_k.Dec = undefined;
-    for (&h3d_list, 0..) |*m, i| {
-        const planted = i >= h3d_which.len;
-        const w = if (planted) h3d_planted[i - h3d_which.len] else h3d_which[i];
-        m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .which = w, .f = try h3d_mod.function(h3d_k.symbol(w)), .arena = std.heap.ArenaAllocator.init(a), .planted = planted };
-    }
-    defer for (&h3d_list) |*m| m.deinit();
-    for (&h3d_list) |*m| try kernels.append(a, m.kernel());
-    var h3p_mod = try cuda.Module.load(gpu.d, &images.h3_image_prompt);
-    defer h3p_mod.unload();
-    const h3p_which = comptime std.enums.values(h3p_k.Which);
-    const h3p_planted = firstPerSymbol(h3p_k);
-    var h3p_list: [h3p_which.len + h3p_planted.len]h3p_k.Prm = undefined;
-    for (&h3p_list, 0..) |*m, i| {
-        const planted = i >= h3p_which.len;
-        const w = if (planted) h3p_planted[i - h3p_which.len] else h3p_which[i];
-        m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .which = w, .f = try h3p_mod.function(h3p_k.symbol(w)), .arena = std.heap.ArenaAllocator.init(a), .planted = planted };
-    }
-    defer for (&h3p_list) |*m| m.deinit();
-    for (&h3p_list) |*m| try kernels.append(a, m.kernel());
-    var h3m_mod = try cuda.Module.load(gpu.d, &images.h3_image_modulation);
-    defer h3m_mod.unload();
-    const h3m_which = comptime std.enums.values(h3m_k.Which);
-    var h3m_list: [h3m_which.len]h3m_k.Mod = undefined;
-    for (h3m_which, &h3m_list) |w, *m| {
-        const f = try h3m_mod.function(h3m_k.symbol(w));
-        m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .which = w, .f = f, .arena = std.heap.ArenaAllocator.init(a) };
-    }
-    defer for (&h3m_list) |*m| m.deinit();
-    for (&h3m_list) |*m| try kernels.append(a, m.kernel());
+    var h3: h3_register.Loaded = undefined;
+    try h3_register.append(&h3, a, gpu, s, &kernels);
+    defer h3.deinit();
     const d3 = try drama3_k.Group.create(a, gpu, s, &kernels);
     defer d3.destroy();
     var ck: ?cuda.ck.Ck = null;
@@ -451,6 +388,8 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     defer ples.destroy();
     const spark_acts = try @import("contract_spark_act.zig").Group.create(a, gpu, s, &act_rows, mods[5], &kernels);
     defer spark_acts.destroy();
+    const situ_acts = try @import("contract_act_situ.zig").Group.create(a, gpu, s, &act_rows, &kernels);
+    defer situ_acts.destroy();
     var gemma_ops: @import("contract_gemma_ops.zig").Group = .{};
     defer gemma_ops.deinit();
     try gemma_ops.init(gpu, s, &act_rows, &vit, &round_fns, mods[5]);
@@ -521,8 +460,7 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     for (&combines) |*x| try kernels.append(a, x.kernel());
     var dense_fns = try cuda.dense_rows.DenseRows.load(gpu.d);
     defer dense_fns.unload();
-    var denses: [moe_k.dense_tiles.len]moe_k.DenseRows = undefined;
-    for (&denses, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .tile = i, .g = &dense_fns };
+    var denses = try dense_rows_k.modes(gpu, s, &dense_fns, mods[5]);
     defer for (&denses) |*x| x.deinit();
     for (&denses) |*x| try kernels.append(a, x.kernel());
     var elementwise: elementwise_k.Set = .{};
@@ -548,12 +486,9 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     for (std.enums.values(fact_k.Kind), &facts) |kind, *m| m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = kind, .lane = flane, .prompt = fprompt, .fold = ffold, .sum = try batch.function("fn_sum_slices") };
     defer for (&facts) |*m| m.deinit();
     for (&facts) |*m| try kernels.append(a, m.kernel());
-    var route = try cuda.route_rows.RouteRows.load(gpu.d);
-    defer route.unload();
-    var routes: [3]route_k.Logits = undefined;
-    for (std.enums.values(route_k.Kind), &routes) |kind, *r| r.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = kind, .route = &route };
-    defer for (&routes) |*r| r.deinit();
-    for (&routes) |*r| try kernels.append(a, r.kernel());
+    var route: route_k.Set = .{};
+    defer route.deinit();
+    try route.add(gpu, s, &kernels);
     var rows_mod = try cuda.Module.load(gpu.d, kk.experts_rows);
     defer rows_mod.unload();
     var fexp_mod = try cuda.Module.load(gpu.d, kk.flashnext_fexp);
@@ -586,28 +521,15 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     for (&wrows) |*x| try kernels.append(a, x.kernel());
     var glm_glue = try cuda.Module.load(gpu.d, kk.glm_glue);
     defer glm_glue.unload();
-    var f32ws: [6]f32w_k.F32w = undefined;
-    for (std.enums.values(f32w_k.Which), &f32ws) |w, *x| x.* = .init(.{ .gpu = gpu, .s = s }, w, try glm_glue.function(switch (w) {
-        .norm_y, .norm_sums => "tf_glm_rmsnorm_4096_f32w",
-        else => "tf_glm_hc_finish_f32w",
-    }));
-    defer for (&f32ws) |*x| x.deinit();
-    for (&f32ws) |*x| try kernels.append(a, x.kernel());
+    var glm_norms: @import("contract_glm_norms.zig").Set = .{};
+    defer glm_norms.deinit();
+    try glm_norms.add(gpu, s, glm_glue, mods[5], &kernels);
+    var glm_mtp: @import("contract_glm_mtp_pick.zig").Set = .{};
+    defer glm_mtp.deinit();
+    try glm_mtp.add(gpu, s, glm_glue, mods[5], &kernels);
     var glm_routers = try glm_router_k.pair(.{ .gpu = gpu, .s = s }, glm_glue, mods[5]);
     defer for (&glm_routers) |*x| x.deinit();
     for (&glm_routers) |*x| try kernels.append(a, x.kernel());
-    var bf16s: [f32w_k.bf16_entries.len]f32w_k.F32w = undefined;
-    for (f32w_k.bf16_entries, &bf16s) |e, *x| {
-        x.* = .init(.{ .gpu = gpu, .s = s }, e.which, try glm_glue.function(e.symbol));
-        x.width = e.width;
-        x.baseline = try mods[5].function(e.old);
-    }
-    defer for (&bf16s) |*x| x.deinit();
-    for (&bf16s) |*x| try kernels.append(a, x.kernel());
-    var f32w_control: f32w_k.F32w = .init(.{ .gpu = gpu, .s = s }, .norm_y, try glm_glue.function("tf_glm_rmsnorm_4096_f32w"));
-    f32w_control.bf16_gamma = true;
-    defer f32w_control.deinit();
-    try kernels.append(a, f32w_control.kernel());
     const glm_fns = try glm.glue.Kernels.load(glm_glue);
     const glm_wide = try @import("contract_glm_wide_expert.zig").Suite.create(gpu, s, &kernels);
     defer glm_wide.destroy();
@@ -657,12 +579,20 @@ fn registered(gpu: check.Gpu, only: []const []const u8, t0: *i96) !g.Tally {
     defer mtp_rows.destroy();
     const weight_only = try @import("contract_weight_only_suite.zig").Suite.create(a, gpu, s, &kernels);
     defer weight_only.destroy(a);
-    const families = try @import("contract_family_sets.zig").Sets.init(gpu, s, a, &kernels, &affine4, cap);
+    var ink2_dflash2: @import("contract_inkling2_dflash2_set.zig").Set = undefined;
+    try ink2_dflash2.init(gpu, s, &mods[5], &kernels);
+    defer ink2_dflash2.deinit();
+    const families = try @import("contract_family_sets.zig").Sets.init(gpu, s, mods[5], a, &kernels, &affine4, cap);
     defer families.deinit();
-    var t: g.Tally = .{};
-    try @import("contract_dump.zig").run(a, kernels.items);
-    t0.* = check.now(gpu.io);
-    @import("contract_after.zig").keep(&kernels, only);
-    try g.runAll(a, kernels.items, 0x6b63, &t);
-    return t;
+    const tfq3_prompt = try @import("contract_tfq3_prompt.zig").Group.create(a, gpu, s, &kernels);
+    defer tfq3_prompt.destroy();
+    if (opt.words.len == 0) try families.repetition.group.verifyExtraCases();
+    // int4's gates are family registrations, so `kernel-contract int4` selects them; the skipped-slot check is not one
+    const int4 = try @import("contract_int4_run.zig").Set.init(gpu, s, a, &kernels);
+    defer int4.deinit();
+    const gemma_exlr8 = try @import("contract_gemma_exlr8.zig").Suite.create(a, gpu, s, &kernels);
+    defer gemma_exlr8.destroy();
+    const exlr8_v4 = try @import("contract_exlr8_v4.zig").Suite.create(a, gpu, s, &kernels);
+    defer exlr8_v4.destroy();
+    return @import("contract_after.zig").gates(gpu, &kernels, opt, t0, listed);
 }

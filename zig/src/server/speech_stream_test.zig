@@ -2,8 +2,7 @@
 const std = @import("std");
 const api = @import("engine_api");
 const server = @import("root.zig");
-const json = server.json;
-const model_text = @import("model_text.zig");
+pub const Bytes = @import("test_text_bytes.zig").Bytes;
 const routes = @import("routes.zig");
 const Conn = @import("http_conn.zig").Conn;
 
@@ -38,23 +37,20 @@ pub const Script = struct {
     reference_rows: [4]u32 = undefined,
     takes: usize = 0,
     voices: []const @import("drama_voice.zig").Voice = &.{},
+    zonos: ?*@import("zonos_speech.zig").State = null,
     get_voices: bool = false,
     expected_rows: ?[]const [11]i32 = null,
     rows_equal: bool = false,
-    /// Voices the engine names itself (Woof); the route then sends code points and a voice index.
-    engine_voices: []const []const u8 = &.{},
-    voice: u32 = 0,
-    prompt: [8]u32 = undefined,
     expected_unconditioned: []const [11]i32 = &.{},
     unconditioned_equal: bool = false,
     cfg_gamma: f32 = 1,
 
-    pub fn engine(e: *Script) api.Engine {
+    fn engine(e: *Script) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .submit_speech = speech } };
     }
     fn info(ctx: *anyopaque) api.Info {
         const e: *Script = @ptrCast(@alignCast(ctx));
-        return .{ .text_generation = false, .speech = .{ .sample_rate = 44100, .frame_length = frame, .max_frames = e.max_frames, .max_prompt_tokens = 4096, .voices = e.engine_voices } };
+        return .{ .text_generation = false, .speech = .{ .sample_rate = 44100, .frame_length = frame, .max_frames = e.max_frames, .max_prompt_tokens = 4096 } };
     }
     fn speech(ctx: *anyopaque, id: api.Id, request: *const api.SpeechRequest, sink: api.Sink) api.SpeechSubmitError!void {
         const e: *Script = @ptrCast(@alignCast(ctx));
@@ -69,8 +65,6 @@ pub const Script = struct {
         }
         const take = e.takes;
         e.seeds[take] = request.seed;
-        e.voice = request.voice;
-        @memcpy(e.prompt[0..@min(8, request.prompt.len)], request.prompt[0..@min(8, request.prompt.len)]);
         e.sampling[take] = .{ .temperature = request.temperature, .top_p = request.top_p, .top_k = request.top_k };
         e.reference_rows[take] = request.reference_rows;
         e.takes += 1;
@@ -107,42 +101,6 @@ pub const Script = struct {
     }
     fn memory(_: *anyopaque, _: bool) ?api.Memory {
         return null;
-    }
-};
-
-/// Every byte is its own token: the route's prompt encoding needs no vocabulary.
-pub const Bytes = struct {
-    pub fn text(t: *Bytes) model_text.Text {
-        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
-    }
-    pub fn encode(_: *anyopaque, a: std.mem.Allocator, input: []const u8, _: bool) model_text.Error![]u32 {
-        const ids = try a.alloc(u32, input.len);
-        for (input, ids) |byte, *id| id.* = byte;
-        return ids;
-    }
-    fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
-        const out = try a.alloc(u8, ids.len);
-        for (ids, out) |id, *byte| byte.* = @intCast(id);
-        return out;
-    }
-    fn tokenId(_: *anyopaque, piece: []const u8) ?u32 {
-        if (std.mem.eql(u8, piece, "<|semantic:0|>")) return 1000;
-        return null;
-    }
-    fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
-        return std.fmt.allocPrint(a, "{d}", .{id});
-    }
-    fn vocabSize(_: *anyopaque) u32 {
-        return 256;
-    }
-    fn eosIds(_: *anyopaque) []const u32 {
-        return &.{};
-    }
-    fn render(_: *anyopaque, _: std.mem.Allocator, _: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error!model_text.Rendered {
-        return error.Template;
-    }
-    fn templateSource(_: *anyopaque) []const u8 {
-        return "";
     }
 };
 
@@ -200,7 +158,8 @@ pub const Served = struct {
         isolated.speech_lock = s.lock;
         s.srv = try server.Server.init(gpa, std.testing.io, script.engine(), s.text.text(), isolated, null);
         if (probe) |p| p.srv = s.srv;
-        if (script.voices.len > 0) try s.srv.voices.swap(script.voices);
+        try s.srv.voices.swap(script.voices);
+        s.srv.zonos = script.zonos;
         if (script.output_full) s.srv.speech_inflight.store(s.srv.info.lanes, .release);
         var head: [256]u8 = undefined;
         const method_path = if (script.get_voices) "GET /v1/voices" else "POST /v1/audio/speech";
@@ -337,6 +296,7 @@ test "a complete stream carries every frame in order, converted, then the termin
     try expectHeader(head, "Content-Type: audio/pcm\r\n");
     try expectHeader(head, "Transfer-Encoding: chunked\r\n");
     try expectHeader(head, "X-Sample-Rate: 44100\r\nX-Channels: 1\r\nX-Bit-Depth: 16\r\n");
+    try expectHeader(head, "X-Audio-Sample-Rate: 44100\r\n");
     try std.testing.expect(std.mem.indexOf(u8, head, "Content-Length") == null);
     var terminated = false;
     const audio = try s.payload(&terminated); // where the route caught each publication is scheduling, not the bytes

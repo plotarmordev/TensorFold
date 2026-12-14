@@ -384,7 +384,7 @@ pub const Buffers = struct {
     }
 
     /// Words one row count's latent shared plan takes: the pairs of a window's rows, then their items and counts.
-    fn latentPlanWords(c: Config) usize {
+    pub fn latentPlanWords(c: Config) usize {
         return latentPlanAt(c).counts + 2;
     }
 
@@ -401,9 +401,14 @@ pub const Buffers = struct {
 
     /// A latent MoE's (or Bolt's) shared plan at `rows` rows (1 to windowRows), as initShared wrote it.
     pub fn latentPlan(b: *const Buffers, c: Config, rows: usize) kern.Plan {
+        return latentPlanFrom(b.shared, c, rows, b.plan.rank, b.plan.hist);
+    }
+
+    /// The shared plan at `rows` rows of plans laid out from `base` as initShared lays them; `rank`, `hist` build them.
+    pub fn latentPlanFrom(base: u64, c: Config, rows: usize, rank: u64, hist: u64) kern.Plan {
         const at = latentPlanAt(c);
-        const members = b.shared + (rows - 1) * latentPlanWords(c) * 4;
-        return .{ .members = members, .items = members + at.items * 4, .counts = members + at.counts * 4, .rank = b.plan.rank, .hist = b.plan.hist };
+        const members = base + (rows - 1) * latentPlanWords(c) * 4;
+        return .{ .members = members, .items = members + at.items * 4, .counts = members + at.counts * 4, .rank = rank, .hist = hist };
     }
 
     /// Writes every row count's shared plan: a latent MoE's (row, share) pairs by Ops.plan, else pairs in row order.
@@ -471,9 +476,9 @@ pub const Buffers = struct {
         }
     }
 
-    /// Engine.reset: every cache and state buffer zeroed, as a fresh request starts (pages: written before any read).
+    /// Engine.reset: fixed state zeroed as a fresh request starts; KV capacity is written before any read.
     pub fn reset(b: *const Buffers, ops: kern.Ops) !void {
-        for (b.planes(), b.state_bytes, 0..) |p, n, i| if (i >= 2 or b.table == 0) try ops.fill32(p, 0, n / 4);
+        for (b.planes()[2..], b.state_bytes[2..]) |p, n| try ops.fill32(p, 0, n / 4);
     }
 
     /// Bytes of the own sequence's planes in the display carveout.
@@ -504,6 +509,29 @@ test "each row count's latent shared plan holds its pairs and items, apart from 
     }
 }
 
+test "an expert rank's latent shared plans from its own base sit as rank 0's do, inside the words it allocates" {
+    var c: Config = undefined;
+    c.latent = 1024;
+    c.bolt = false;
+    c.shares = 2;
+    c.world = 2;
+    var b: Buffers = undefined;
+    b.shared = 0x10000;
+    b.plan.rank = 0x20000;
+    b.plan.hist = 0x30000;
+    const base: u64 = 0x40000;
+    const bytes = windowRows(c) * Buffers.latentPlanWords(c) * 4; // cuda_worker.serve's slot
+    for (1..windowRows(c) + 1) |rows| {
+        const r0 = b.latentPlan(c, rows);
+        const r1 = Buffers.latentPlanFrom(base, c, rows, b.plan.rank, b.plan.hist);
+        try std.testing.expectEqual(r0.members - b.shared, r1.members - base);
+        try std.testing.expectEqual(r0.items - r0.members, r1.items - r1.members);
+        try std.testing.expectEqual(r0.counts - r0.members, r1.counts - r1.members);
+        try std.testing.expect(r1.items - r1.members >= rows * c.ownShares() * 4);
+        try std.testing.expect(r1.counts + 8 <= base + bytes);
+    }
+}
+
 test "Bolt's shared slot holds a plan for every window row count" {
     var c: Config = undefined;
     c.latent = 1024;
@@ -525,7 +553,7 @@ test "Bolt's shared slot holds a plan for every window row count" {
     }
 }
 
-test "wide rounds: with the switch off the shared plans are main's, in bytes and in where each row count's plan sits (REV83 2)" {
+test "wide rounds: with the switch off the shared plans are main's, in bytes and in where each row count's plan sits" {
     var c: Config = .{ .hidden = 8, .vocab = 16, .layers = 2, .mamba_heads = 2, .mamba_head_dim = 4, .groups = 1, .state = 4, .conv_kernel = 4, .heads = 2, .kv_heads = 1, .head_dim = 4, .experts = 4, .top_k = 2, .expert_width = 4, .shared_width = 8, .routed_scaling = 1, .eps = 1e-5 };
     // main: 16 rows of members a half, then 8 words a row count (items at 0, counts at 6)
     try std.testing.expectEqual(@as(usize, (2 * 16 + 8 * 16) * 4), sharedBytes(c));
@@ -541,4 +569,8 @@ test "wide rounds: with the switch off the shared plans are main's, in bytes and
     try std.testing.expectEqual(@as(usize, (2 * 32 + 14 * 32) * 4), sharedBytes(c));
     b.wide_plans = true;
     try std.testing.expectEqual(@as(u64, 0x1000 + (2 * 32 + 14 * 16) * 4), b.sharedPlan(17).items);
+}
+
+test {
+    _ = @import("cuda_state_reset_test.zig");
 }

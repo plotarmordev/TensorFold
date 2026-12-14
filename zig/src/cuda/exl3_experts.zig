@@ -1,5 +1,6 @@
 //! The EXL3 routed experts (exl3/experts.cu's device code): the group, the grouped GEMMs, the epilogues.
 const std = @import("std");
+const abi = @import("abi.zig");
 const driver = @import("driver.zig");
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
@@ -15,6 +16,8 @@ const Stream = stream_.Stream;
 pub const DType = exl3.DType;
 pub const Codebook = exl3.Codebook;
 pub const prompt = @import("exl3_prompt.zig");
+/// Minimum GPU SM count for narrow 64/32-column k8 decode tiles (keeps 48-SM GPUs on 128-col grouped).
+pub const high_sm_min: usize = 96;
 
 /// One layer's routed experts (experts.py's Exl3RoutedExperts): per-expert trellis pointers, stacked scales, the clamp.
 pub const Layer = struct {
@@ -37,20 +40,26 @@ pub const Layer = struct {
     uniform_k2: u32 = 0, // nonzero only when the loader verified this half-bit width for every projection
     uniform_k2_gu: u32 = 0, // nonzero when the loader verified this half-bit width for every gate and up matrix
     uniform_k2_d: u32 = 0, // nonzero when the loader verified this half-bit width for every down matrix
+    mixed_gu: u32 = 0, // bit k2 for each width of an expert's gate and up (the loader verified the two alike), else 0
+    mixed_d: u32 = 0, // bit k2 for each down width, else 0
     shared_input: bool = false, // the loader verified identical gate/up input scales across every expert
     gu_stride: usize = 0, // gate/up trellis row stride in tiles (0: contiguous per projection)
     limit: f32 = 0, // the SwiGLU clamp (0: none)
-    act_mode: i32 = 0, // 0: GLM's bf16 roundings (the route RED-SNOW runs), 1: fp32, 2: SwiGLU-OAI (Grouped only)
+    // 0: GLM's bf16 roundings (RED-SNOW), 1: fp32, 2: SwiGLU-OAI (Grouped only)
+    act_mode: i32 = 0, // 3: softcaps
     alpha: f32 = 0, // SwiGLU-OAI's sigmoid scale (act_mode 2)
+    caps: [2]f32 = .{ 0, 0 }, // the gate and up softcaps (act_mode 3, Inkling 2)
 };
 
-/// The item plan a decode window takes: the family's Router and the plan buffer the caller holds.
+/// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
 pub const Items = struct {
     router: *const grouped.Router,
     plan: grouped.Plan,
+    tile: usize = 16, // 16, or 32 for the 64-column wide kernel (mul1 only)
+    reject_invalid: bool = false, // true: omit picks outside [0, l.experts), as Inkling's old group did
 };
 
-/// What one projection launches (experts.py default_config): the 8-tile 4-warp K splits, shape-fixed; n % 128 required.
+/// Select the split count for a projection.
 pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
     const cands = [_]usize{ if (gateup) 4 else 1, 2, 1 };
     for (cands) |sk| {
@@ -141,6 +150,15 @@ pub const Experts = struct {
     grouped: [3]Function, // one per codebook
     gateup: Function,
     down_combine: Function,
+    wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
+    k8_nt4: Function = undefined, // tf_exl3_grouped_mul1_k8_nt4: 4-bit mul1, 64 columns
+    k8_nt2: Function = undefined, // tf_exl3_grouped_mul1_k8_nt2: 4-bit mul1, 32 columns
+    sm_count: usize = 0, // GPU SM count; narrow k8 tiles activate at >= high_sm_min SMs
+    /// tf_exl3_down_items_2: a 16-pair item's down projection and its rows' end in one program (mul1, one K split).
+    down_items: ?Function = null,
+    /// tf_exl3_gateup_fold_2: an item's gate or up sums over all four K splits in one program (mul1, 16-pair items).
+    gateup_fold: ?Function = null,
+    capped: Function = undefined, // the gate/up epilogue for act_mode 3
     prompt: prompt.Kernels = undefined,
     plan_rotate: Function = undefined,
     plan_finish: Function = undefined,
@@ -170,8 +188,22 @@ pub const Experts = struct {
             try e.mod.function("tf_exl3_grouped_2"),
         };
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
+        e.wide = try e.mod.function("tf_exl3_grouped_wide_2");
+        e.k8_nt4 = try e.mod.function("tf_exl3_grouped_mul1_k8_nt4");
+        e.k8_nt2 = try e.mod.function("tf_exl3_grouped_mul1_k8_nt2");
+        e.capped = try e.mod.function("tf_exl3_gateup_capped");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+        var dev: abi.Device = 0;
+        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+        var sms: c_int = 0;
+        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
+        e.sm_count = @intCast(@max(sms, 1));
         return e;
+    }
+
+    pub fn loadItemKernels(e: *Experts) !void {
+        e.down_items = try e.mod.function("tf_exl3_down_items_2");
+        e.gateup_fold = try e.mod.function("tf_exl3_gateup_fold_2");
     }
 
     pub fn unload(e: *Experts) void {
@@ -188,7 +220,7 @@ pub const Experts = struct {
         try e.runWith(s, l, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, null);
     }
 
-    /// run() on a decode window's item plan (`it`): the grouped kernels in standard mode, the slot rows in `ey`.
+    /// run() on an item plan (`it`): the grouped kernels in standard mode, the slot rows in `ey` (0: scratch y).
     pub fn runWith(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items) !void {
         const d = l.dims;
         const w = l.width;
@@ -196,7 +228,8 @@ pub const Experts = struct {
         std.debug.assert(rows >= 1 and rows <= sc.rows);
         std.debug.assert(slots >= 1 and slots <= 32);
         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
-        if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts; // SwiGLU-OAI runs through Grouped only
+        // SwiGLU-OAI: Grouped only
+        if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
         const g_sk = try plan(d, w, true);
         const d_sk = try plan(w, d, false);
         const p = rows * slots;
@@ -207,20 +240,26 @@ pub const Experts = struct {
                 return @intCast(v);
             }
         }.f;
-        // A decode window's item plan: the picks grouped into 16-pair items, the grouped kernels in standard mode.
-        const items = it != null; // one codebook a launch, a plan, and ey to write the slot rows into: nothing else
-        if (items and (l.codebook != .mcg or wts != 0 or out != 0 or ey == 0 or it.?.plan.members == 0 or it.?.plan.items == 0 or it.?.plan.counts == 0)) return error.TileNotBuilt;
-        const nx: usize = if (items) grouped.maxItems(p, l.experts + 1, 16) else maxu; // grid x and nexp_max
-        const mtu: usize = if (items) 1 else mt; // member tiles a program (a 16-pair item, or ceil(rows/16))
+        // An item plan: the picks grouped into 16- or 32-pair items, the grouped kernels in standard mode.
+        const items = it != null;
+        const tile: usize = if (items) it.?.tile else 16;
+        const wide = tile == 32; // 32-pair items take the wide kernel, built for mul1
+        if (items and (it.?.plan.members == 0 or it.?.plan.items == 0 or it.?.plan.counts == 0)) return error.TileNotBuilt;
+        if ((tile != 16 and !wide) or (wide and l.codebook != .mul1)) return error.TileNotBuilt;
+        const nx: usize = if (items) grouped.maxItems(p, l.experts + 1, tile) else maxu; // grid x and nexp_max
+        const mtu: usize = if (items) 1 else mt; // member tiles a program (one item, or ceil(rows/16))
         const uids = if (items) it.?.plan.items else sc.ids;
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
-        const maxm_a: i32 = if (items) 16 else i32d(rows);
+        const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
+        const proj = if (wide) e.wide else e.grouped[@backingInt(l.codebook)];
+        const cols: usize = if (wide) 64 else 128;
         const std_a: i32 = if (items) 1 else 0;
         const skip_a: i32 = if (items) i32d(l.experts) else -1;
 
         if (items) {
-            try it.?.router.route(s, pick, p, l.experts + 1, 16, it.?.plan);
+            const route_experts = if (it.?.reject_invalid) l.experts else l.experts + 1;
+            try it.?.router.route(s, pick, p, route_experts, tile, it.?.plan);
         } else {
             var a: launch_.Args = .{};
             a.add(pick);
@@ -246,11 +285,21 @@ pub const Experts = struct {
         r.add(i32d(d));
         r.add(i32d(slots));
         r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
 
+        // Finish four gate/up splits in the original order within one block.
+        const fold: ?Function = if (!l.shared_input and items and !wide and l.codebook == .mul1 and g_sk == 4 and (d / 16) % 16 == 0) e.gateup_fold else null;
+        const fold_items: usize = @min(nx, @max(1, (6 << 20) / (tile * d * 2)));
+        const ep_sk: usize = if (fold != null) 1 else g_sk;
+        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = if (l.shared_input) 1 else 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+
+        const kw = prompt.widths(l);
+        const narrow_k8 = !wide and l.codebook == .mul1 and e.sm_count >= high_sm_min;
+        const gu_k8 = narrow_k8 and kw.gu == 8 and w % 64 == 0;
+        const gu_fn = if (gu_k8) e.k8_nt4 else proj;
+        const gu_cols: usize = if (gu_k8) 64 else cols;
         var g: launch_.Args = .{};
         g.add(sc.xg);
-        g.add(sc.xu);
+        g.add(if (l.shared_input) sc.xg else sc.xu);
         g.add(l.gate);
         g.add(l.up);
         g.add(l.gate_k2);
@@ -270,7 +319,7 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(std_a);
         g.add(skip_a);
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        if (fold == null) try launch_.launch(gu_fn, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / gu_cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -281,12 +330,26 @@ pub const Experts = struct {
         ep.add(sc.xd);
         ep.add(i32d(p));
         ep.add(i32d(w));
-        ep.add(i32d(g_sk));
+        ep.add(i32d(ep_sk));
         ep.add(i32d(l.experts));
         ep.add(l.limit);
         ep.add(l.act_mode);
-        try launch_.launch(e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+        if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
+        if (fold) |f| {
+            var first: usize = 0;
+            while (first < nx) : (first += fold_items) {
+                const n = @min(fold_items, nx - first);
+                var fa = g;
+                fa.add(@as(i64, @intCast(first))); // FoldArgs.first
+                try launch_.launch(f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(w / 128), .z = 2 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &fa);
+            }
+        }
+        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
+        const dn_k8_nt2 = narrow_k8 and kw.d == 8 and rows <= 2 and d % 32 == 0;
+        const dn_k8_nt4 = !dn_k8_nt2 and narrow_k8 and kw.d == 8 and d % 64 == 0;
+        const dn_fn = if (dn_k8_nt2) e.k8_nt2 else if (dn_k8_nt4) e.k8_nt4 else proj;
+        const dn_cols: usize = if (dn_k8_nt2) 32 else if (dn_k8_nt4) 64 else cols;
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
         dn.add(sc.xd);
@@ -309,13 +372,20 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(std_a);
         dn.add(skip_a);
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / 128), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        // Finish unweighted slot outputs directly when the down projection has one split.
+        const down_items: ?Function = if (items and !wide and l.codebook == .mul1 and d_sk == 1 and wts == 0) e.down_items else null;
+        if (down_items) |f| {
+            dn.add(l.svh_d);
+            dn.add(if (ey != 0) ey else sc.y);
+            return launch_.launch(f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        }
+        try launch_.launch(dn_fn, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / dn_cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
         cb.add(pick);
         cb.add(l.svh_d);
-        cb.add(if (items) ey else sc.y); // items: write ey's routed slot rows in place (no copy back)
+        cb.add(if (ey != 0) ey else sc.y); // ey: write the caller's routed slot rows in place (no copy back)
         cb.add(wts);
         cb.add(out);
         cb.add(i32d(p));

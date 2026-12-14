@@ -20,10 +20,10 @@ pub const path = "/v1/execution/witness";
 /// The component digests a known snapshot names, in the order `content` hashes them.
 pub const components = [_][]const u8{ "engine", "binary", "text", "preparation", "environment" };
 
-/// --execution-witness answers only authenticated readers: an API key, or the owner-only --unix-socket.
+/// --execution-witness answers only authenticated readers: an API key, the owner-only --unix-socket or --listen-fd.
 pub fn refusal(args: cli.Args, keys: bool) ?[]const u8 {
-    if (!args.execution_witness or keys or args.unix_socket != null) return null;
-    return "--execution-witness needs an API key (--api-key, --api-key-file or TENSORFOLD_API_KEY) or --unix-socket";
+    if (!args.execution_witness or keys or args.unix_socket != null or args.listen_fd != null) return null;
+    return "--execution-witness needs an API key (--api-key, --api-key-file or TENSORFOLD_API_KEY), --unix-socket or --listen-fd";
 }
 
 /// Whether the flags or TENSORFOLD_API_KEY give the key store a key before the load; serve refuses a malformed one.
@@ -34,29 +34,38 @@ pub fn keysNamed(a: Allocator, args: cli.Args, env_keys: []const u8) bool {
     return keys.enabled() or args.api_key_file != null;
 }
 
-/// The first flag outside the witness's first path: learning, drafting, imprint, Cortheon, compaction, kept disk state.
-pub fn excluded(args: cli.Args) ?[]const u8 {
+/// First excluded flag for an engine that either admits or rejects `--drafter`.
+pub fn excludedFor(args: cli.Args, admits_drafter: bool) ?[]const u8 {
     const checks = [_]struct { []const u8, bool }{
         .{ "--slide", args.slide },
         .{ "--learn-conversations", args.learn_conversations },
         .{ "--learn", args.learn },
         .{ "--spill-gib", (args.spill_gib orelse 0) > 0 },
+        .{ "--spill-max-age", args.spill_max_age_days != 7 },
         .{ "--compact-at", args.compact_auto or args.compact_fraction != null },
         .{ "--compact-memory", args.compact_memory != null },
         .{ "--cortheon", args.cortheon },
         .{ "--recall", args.recall },
-        .{ "--drafter", args.drafter != null },
+        .{ "--drafter", args.drafter != null and !admits_drafter },
         .{ "--mtp-drafts", (args.mtp_drafts orelse 0) > 0 },
         .{ "--record", args.record != null },
+        .{ "--glp", args.glp != null },
         .{ "--vision", args.vision },
-        .{ "--tp", args.tp > 1 },
         .{ "--speed-up", args.speed_up != null },
         .{ "--kv-cache", !std.mem.eql(u8, args.kv_cache, "bf16") },
         .{ "--prompt-precision", !std.mem.eql(u8, args.prompt_precision, "bf16") },
+        .{ "--embedding-residency", args.embedding_residency != null },
+        .{ "--variant", args.variant != null },
         .{ "--rope-yarn", args.rope_yarn != null },
+        .{ "--allow-switch", args.switching() }, // the served model, and so its snapshot, can change at any time
     };
     for (checks) |c| if (c[1]) return c[0];
     return null;
+}
+
+/// First excluded flag: learning, drafting, steering, imprint, Cortheon, compaction or kept disk state.
+pub fn excluded(args: cli.Args) ?[]const u8 {
+    return excludedFor(args, false);
 }
 
 /// A known snapshot: `content` over the engine's path and the components, `witness` over content, instance and epoch.
@@ -65,6 +74,8 @@ pub const Composed = struct { path: []const u8, content: [32]u8, witness: [32]u8
 pub const Snapshot = struct {
     instance: [16]u8,
     epoch: u64,
+    confidential: bool = false, // --confidential, which `preparation` also binds
+    keep_seconds: u32 = 0, // --confidential-keep-seconds: the keep bound the snapshot names (#6460)
     result: union(enum) { unknown: struct { reason: Reason, feature: ?[]const u8 = null }, known: Composed },
 
     fn unknown(s: Snapshot, reason: Reason, feature: ?[]const u8) Snapshot {
@@ -122,6 +133,9 @@ pub const State = struct {
     io: Io,
     instance: [16]u8,
     excluded: ?[]const u8,
+    has_drafter: bool = false,
+    confidential: bool,
+    keep_seconds: u32,
     preparation: [32]u8,
     environment: [32]u8,
     binary: ?parts.Binary,
@@ -141,8 +155,9 @@ pub const State = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        const admits_drafter = if (srv.info.witness) |w| w.drafter else false;
         const s = try gpa.create(State);
-        s.* = .{ .gpa = gpa, .io = io, .instance = instance, .excluded = excluded(args), .preparation = undefined, .environment = undefined, .binary = binary, .text = text };
+        s.* = .{ .gpa = gpa, .io = io, .instance = instance, .excluded = excludedFor(args, admits_drafter), .has_drafter = args.drafter != null, .confidential = args.confidential, .keep_seconds = @intCast(@max(args.confidential_keep_seconds, 0)), .preparation = undefined, .environment = undefined, .binary = binary, .text = text };
         errdefer gpa.destroy(s);
         s.preparation = try parts.preparation(a, srv.config, srv.text);
         s.environment = try parts.environment(a, srv.config.environ);
@@ -161,12 +176,18 @@ pub const State = struct {
 
     fn startEngine(s: *State, srv: *Server) void {
         const m = srv.idle_manager orelse {
-            if (srv.info.witness) |w| w.start();
+            if (s.allowsEngine(srv.info)) if (srv.info.witness) |w| w.start();
             return;
         };
         m.mutex.lockUncancelable(s.io);
         defer m.mutex.unlock(s.io);
-        if (!m.parked) if (srv.info.witness) |w| w.start();
+        if (!m.parked and s.allowsEngine(srv.info)) if (srv.info.witness) |w| w.start();
+    }
+
+    fn allowsEngine(s: *const State, info: api.Info) bool {
+        if (!s.has_drafter) return true;
+        const source = info.witness orelse return false;
+        return source.drafter;
     }
 
     /// Stops a hash in progress at its next block, so a stop right after ready does not wait for it.
@@ -179,7 +200,7 @@ pub const State = struct {
     /// A new engine is published; the caller holds the lock its readers take (the idle manager's).
     pub fn bump(s: *State, info: api.Info) void {
         _ = s.epoch.fetchAdd(1, .acq_rel);
-        if (s.excluded == null and s.started.load(.acquire)) if (info.witness) |w| w.start(); // a reloaded engine hashes again
+        if (s.excluded == null and s.allowsEngine(info) and s.started.load(.acquire)) if (info.witness) |w| w.start();
     }
 
     fn work(s: *State) void {
@@ -196,7 +217,7 @@ pub const State = struct {
 
     /// The engine's facts and epoch read together under the lock every engine swap takes; then the server parts.
     pub fn read(s: *State, srv: *Server) Snapshot {
-        var snap: Snapshot = .{ .instance = s.instance, .epoch = s.epoch.load(.acquire), .result = undefined };
+        var snap: Snapshot = .{ .instance = s.instance, .epoch = s.epoch.load(.acquire), .confidential = s.confidential, .keep_seconds = s.keep_seconds, .result = undefined };
         if (s.excluded) |flag| return snap.unknown(.feature_excluded, flag);
         const engine = switch (s.engineFacts(srv, &snap.epoch)) {
             .pending => return snap.unknown(.pending, null),
@@ -220,18 +241,19 @@ pub const State = struct {
     fn engineFacts(s: *State, srv: *Server, epoch: *u64) Facts {
         const m = srv.idle_manager orelse {
             epoch.* = s.epoch.load(.acquire);
-            return factsOf(srv.info);
+            return factsOf(srv.info, s.has_drafter);
         };
         m.mutex.lockUncancelable(s.io);
         defer m.mutex.unlock(s.io);
         epoch.* = s.epoch.load(.acquire);
         if (m.parked) return .{ .unknown = if (m.state == .loading) .reloading else .parked };
-        return factsOf(srv.info);
+        return factsOf(srv.info, s.has_drafter);
     }
 };
 
-fn factsOf(info: api.Info) Facts {
+fn factsOf(info: api.Info, has_drafter: bool) Facts {
     const source = info.witness orelse return .{ .unknown = .unsupported_path };
+    if (has_drafter and !source.drafter) return .{ .unknown = .unsupported_path };
     return source.facts();
 }
 
@@ -243,21 +265,29 @@ fn reasonOf(e: anyerror) Reason {
 pub fn route(srv: *Server, conn: *Conn, a: Allocator) void {
     const state = srv.witness orelse return routes.unknown(conn, a);
     if (srv.draining.load(.seq_cst)) return routes.sendDraining(conn, "{\"status\":\"draining\"}");
+    // the snapshot names the resident engine's facts: a switch between models owns them (#4816)
+    const model_switch = @import("model_switch.zig");
+    const held = model_switch.lockRead(srv);
+    defer model_switch.unlockRead(srv);
+    if (held) return routes.waiting(conn, false, @import("wait_reason.zig").engine_switching);
     conn.sendJson(200, render(a, state.read(srv)) catch return);
 }
 
-/// The snapshot's JSON: known with its digests, or unknown with its reason (and the excluded flag).
+/// The snapshot's JSON: known with its digests or unknown with its reason, and `confidential` when that flag is on.
 pub fn render(a: Allocator, snap: Snapshot) ![]u8 {
     const instance = std.fmt.bytesToHex(snap.instance, .lower);
+    var bound: std.json.ObjectMap = .empty;
+    if (snap.confidential and snap.keep_seconds > 0) try bound.put(a, "keep_seconds", .{ .integer = snap.keep_seconds });
+    const confidential: ?std.json.Value = if (!snap.confidential) null else if (snap.keep_seconds == 0) .{ .bool = true } else .{ .object = bound };
     switch (snap.result) {
-        .unknown => |u| return std.json.Stringify.valueAlloc(a, .{ .schema = 1, .state = "unknown", .reason = @tagName(u.reason), .feature = u.feature, .instance = instance[0..], .epoch = snap.epoch }, .{ .emit_null_optional_fields = false }),
+        .unknown => |u| return std.json.Stringify.valueAlloc(a, .{ .schema = 1, .state = "unknown", .reason = @tagName(u.reason), .feature = u.feature, .confidential = confidential, .instance = instance[0..], .epoch = snap.epoch }, .{ .emit_null_optional_fields = false }),
         .known => |k| {
             var hex: [components.len][64]u8 = undefined;
             for (k.parts, &hex) |p, *x| x.* = std.fmt.bytesToHex(p, .lower);
             const witness = std.fmt.bytesToHex(k.witness, .lower);
             const content = std.fmt.bytesToHex(k.content, .lower);
             const named = .{ .engine = hex[0][0..], .binary = hex[1][0..], .text = hex[2][0..], .preparation = hex[3][0..], .environment = hex[4][0..] };
-            return std.json.Stringify.valueAlloc(a, .{ .schema = 1, .state = "known", .witness = witness[0..], .content = content[0..], .instance = instance[0..], .epoch = snap.epoch, .path = k.path, .components = named }, .{});
+            return std.json.Stringify.valueAlloc(a, .{ .schema = 1, .state = "known", .confidential = confidential, .witness = witness[0..], .content = content[0..], .instance = instance[0..], .epoch = snap.epoch, .path = k.path, .components = named }, .{ .emit_null_optional_fields = false });
         },
     }
 }

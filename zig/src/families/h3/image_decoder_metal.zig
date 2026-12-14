@@ -1,5 +1,4 @@
-//! MiniMax-H3-Image's image decoder on Metal: the VAE's 2D ViT decoder in bf16, tiles in batches. Tensor-unit
-//! products with SwiGLU folded into w1's on the M5; main's simdgroup-matrix products and separate SwiGLU elsewhere.
+//! MiniMax-H3-Image's image decoder on Metal: the VAE's 2D ViT decoder in bf16 on any Apple GPU, tiles in batches.
 const std = @import("std");
 const mtl = @import("metal");
 const kernels = @import("h3_image_decoder_kernels");
@@ -7,7 +6,6 @@ const gpu_turn = @import("gpu_turn");
 pub const host = @import("image_decoder.zig");
 pub const vae = @import("picture_vae.zig");
 pub const reference = @import("image_decoder_reference.zig");
-pub const host_decoder = @import("image_decoder_host.zig");
 const read_ahead = @import("read_ahead.zig");
 
 const W = host.width;
@@ -38,15 +36,13 @@ pub const Timing = struct { wall: f64 = 0, gpu: f64 = 0, paused: f64 = 0 };
 /// What one pass runs: the embedding, blocks [from, to), then norm_out and proj_out.
 pub const Stages = struct { embed: bool = true, from: usize = 0, to: usize, final: bool = true };
 
-/// Tiles a pass holds at most; `scratch` is sized at `prepare`. 128 covers a 2048² picture's
-/// 121 tiles in one pass, the way mmh3 decodes its whole canvas at once.
-pub const most_batch = 128;
+/// Tiles a pass holds at most.
+pub const most_batch = 64;
 
 const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 
-/// A pass's buffers: the stream, normed rows, q | k | v (and, without tensor units, w1's rows), heads, attention, FFN,
-/// outputs.
-const Views = struct { x: Ref, xn: Ref, wide: Ref, q: Ref, k: Ref, v: Ref, o: Ref, act: Ref, out: Ref, tok: Ref, cos: Ref, sin: Ref, origins: Ref };
+/// A pass's buffers: the stream, normed rows, q | k | v (and later w1's rows), heads, attention, FFN, outputs.
+const Views = struct { x: Ref, xn: Ref, wide: Ref, q: Ref, k: Ref, v: Ref, o: Ref, act: Ref, out: [2]Ref, tok: Ref, cos: Ref, sin: Ref, origins: [2]Ref };
 
 pub const Decoder = struct {
     gpa: std.mem.Allocator,
@@ -56,8 +52,6 @@ pub const Decoder = struct {
     pipes: [kernel_names.len]mtl.Pipeline,
     plan: host.Plan,
     theta: f32,
-    /// This GPU has tensor units (the M5): its products run on them, SwiGLU in w1's epilogue.
-    tensor: bool,
     /// Every parameter in bf16, laid out as `plan` says.
     weights: mtl.Buffer,
     /// The raw latent [24, rows, cols] in fp32 that passes read their tiles from.
@@ -75,16 +69,13 @@ pub const Decoder = struct {
     give_way: ?gpu_turn.Turn = null,
 
     /// `layers` blocks and the rotary `theta`, the kernels compiled from source, the weights' buffer unfilled.
-    /// The library is assembled for this GPU (image_decoder.zig's `assemble`).
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, layers: usize, theta: f32) !*Decoder {
         const plan = try host.Plan.init(layers);
         const d = try gpa.create(Decoder);
         errdefer gpa.destroy(d);
-        d.* = .{ .gpa = gpa, .device = device, .queue = try device.queue(), .lib = undefined, .pipes = undefined, .plan = plan, .theta = theta, .tensor = device.tensorUnits(), .weights = undefined };
+        d.* = .{ .gpa = gpa, .device = device, .queue = try device.queue(), .lib = undefined, .pipes = undefined, .plan = plan, .theta = theta, .weights = undefined };
         errdefer d.queue.deinit();
-        const source = try kernels.assemble(gpa, d.tensor, kernels.source);
-        defer gpa.free(source);
-        d.lib = try mtl.Library.fromSource(device, source, mtl.CompileOptions.mlx());
+        d.lib = try mtl.Library.fromSource(device, kernels.source, mtl.CompileOptions.mlx());
         errdefer d.lib.deinit();
         var made: usize = 0;
         errdefer for (d.pipes[0..made]) |p| p.deinit();
@@ -149,8 +140,7 @@ pub const Decoder = struct {
         if (d.scratch) |s| s.deinit();
         d.scratch = null;
         const m = batch * n;
-        const wide: usize = if (d.tensor) 3 * W else 2 * F;
-        const sizes = [_]usize{ m * W * 2, m * W * 2, m * wide * 2, m * W * 2, m * W * 2, m * W * 2, m * W * 2, m * F * 2, m * host.patch * 2, batch * h * w * host.channels * 2, n * vae.rotated * 2, n * vae.rotated * 2, batch * 8 };
+        const sizes = [_]usize{ m * W * 2, m * W * 2, m * 2 * F * 2, m * W * 2, m * W * 2, m * W * 2, m * W * 2, m * F * 2, m * host.patch * 2, m * host.patch * 2, batch * h * w * host.channels * 2, n * vae.rotated * 2, n * vae.rotated * 2, batch * 8, batch * 8 };
         var total: usize = 0;
         for (sizes) |s| total += std.mem.alignForward(usize, s, 256);
         const buf = try d.device.buffer(total, mtl.ResourceOptions.shared);
@@ -161,7 +151,7 @@ pub const Decoder = struct {
             r.* = .{ .buf = buf, .off = at };
             at += std.mem.alignForward(usize, s, 256);
         }
-        d.views = .{ .x = refs[0], .xn = refs[1], .wide = refs[2], .q = refs[3], .k = refs[4], .v = refs[5], .o = refs[6], .act = refs[7], .out = refs[8], .tok = refs[9], .cos = refs[10], .sin = refs[11], .origins = refs[12] };
+        d.views = .{ .x = refs[0], .xn = refs[1], .wide = refs[2], .q = refs[3], .k = refs[4], .v = refs[5], .o = refs[6], .act = refs[7], .out = .{ refs[8], refs[9] }, .tok = refs[10], .cos = refs[11], .sin = refs[12], .origins = .{ refs[13], refs[14] } };
         try host.rotary(h, w, d.theta, d.bits(d.views.cos, n * vae.rotated), d.bits(d.views.sin, n * vae.rotated));
         d.rows = rows;
         d.cols = cols;
@@ -182,19 +172,22 @@ pub const Decoder = struct {
 
     /// proj_out's rows [tiles * tokens, 768] (bf16 bits) after the last pass that ran the final stage.
     pub fn projected(d: *const Decoder) []const u16 {
-        return d.bits(d.views.out, d.batch * d.tokens * host.patch);
+        return d.projectedSlot(0);
     }
 
-    /// One command buffer: `stages` on the tiles whose first cells (row, column) are `origins`.
-    pub fn pass(d: *Decoder, origins: []const [2]u32, stages: Stages) !Timing {
+    fn projectedSlot(d: *const Decoder, slot: usize) []const u16 {
+        return d.bits(d.views.out[slot], d.batch * d.tokens * host.patch);
+    }
+
+    fn submit(d: *Decoder, origins: []const [2]u32, stages: Stages, slot: usize) !mtl.CommandBuffer {
         if (d.scratch == null or origins.len == 0 or origins.len > d.batch) return error.H3BadTiles;
         if (stages.from > stages.to or stages.to > d.plan.layers) return error.H3BadTiles;
-        const slots = @as([*][2]u32, @ptrCast(@alignCast(d.views.origins.buf.contents() + d.views.origins.off)))[0..origins.len];
+        const orig_ref = d.views.origins[slot];
+        const slots = @as([*][2]u32, @ptrCast(@alignCast(orig_ref.buf.contents() + orig_ref.off)))[0..origins.len];
         for (slots, origins) |*s, o| {
             if (o[0] + d.h > d.rows or o[1] + d.w > d.cols) return error.H3BadTiles;
             s.* = o;
         }
-        const started = mtl.clock.seconds();
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = d.queue.commandBuffer();
@@ -202,22 +195,35 @@ pub const Decoder = struct {
         const s: Shape = .{ .tiles = @intCast(origins.len), .h = @intCast(d.h), .w = @intCast(d.w), .tokens = @intCast(d.tokens), .rows = @intCast(d.rows), .cols = @intCast(d.cols), .m = @intCast(origins.len * d.tokens) };
         const v = d.views;
         if (stages.embed) {
-            d.run(e, .post_quant, &.{ .{ .buf = d.latent.? }, v.origins, d.param(d.plan.head(.post_w)), d.param(d.plan.head(.post_b)), v.tok }, s, mtl.Size.of(host.channels, origins.len * d.h * d.w, 1), mtl.Size.of(host.channels, 8, 1), false);
+            d.run(e, .post_quant, &.{ .{ .buf = d.latent.? }, orig_ref, d.param(d.plan.head(.post_w)), d.param(d.plan.head(.post_b)), v.tok }, s, mtl.Size.of(host.channels, origins.len * d.h * d.w, 1), mtl.Size.of(host.channels, 8, 1), false);
             d.run(e, .embed, &.{ v.tok, d.param(d.plan.head(.embed_w)), d.param(d.plan.head(.embed_b)), d.param(d.plan.head(.registers)), v.x }, s, mtl.Size.of(W, s.m, 1), mtl.Size.of(256, 1, 1), false);
         }
         for (stages.from..stages.to) |i| d.layer(e, s, i);
         if (stages.final) {
             d.run(e, .layer_norm, &.{ v.x, d.param(d.plan.tail(.norm_w)), d.param(d.plan.tail(.norm_b)), v.xn }, s, mtl.Size.of(s.m, 1, 1), mtl.Size.of(256, 1, 1), true);
-            d.gemm(e, s, v.xn, d.plan.tail(.proj_w), d.plan.tail(.proj_b), .plain, v.out, host.patch, W);
+            d.gemm(e, s, v.xn, d.plan.tail(.proj_w), d.plan.tail(.proj_b), null, v.out[slot], host.patch, W);
         }
         e.end();
         cb.commit();
+        return cb.retain();
+    }
+
+    fn finish(cb: mtl.CommandBuffer) !f64 {
+        defer cb.release();
         cb.wait();
         if (cb.failure()) |msg| {
             std.log.err("h3 image decoder: a pass failed on the GPU: {s}", .{msg});
             return error.GpuFailure;
         }
-        return .{ .wall = mtl.clock.seconds() - started, .gpu = cb.gpuSeconds() };
+        return cb.gpuSeconds();
+    }
+
+    /// One command buffer: `stages` on the tiles whose first cells (row, column) are `origins`.
+    pub fn pass(d: *Decoder, origins: []const [2]u32, stages: Stages) !Timing {
+        const started = mtl.clock.seconds();
+        const cb = try d.submit(origins, stages, 0);
+        const gpu = try finish(cb);
+        return .{ .wall = mtl.clock.seconds() - started, .gpu = gpu };
     }
 
     fn param(d: *const Decoder, offset: usize) Ref {
@@ -231,21 +237,13 @@ pub const Decoder = struct {
         if (whole) e.dispatchGroups(grid, group) else e.dispatchThreads(grid, group);
     }
 
-    /// How a product's epilogue writes y: its rounded sum, added through LayerScale `scale` into y (mode 1), or
-    /// w1's SwiGLU over [gate n | value n] rows of w (mode 2, tensor units only).
-    const Epilogue = union(enum) { plain, layer_scale: usize, swiglu };
-
-    /// y = bf16(x w^T + b) for w [n, k] at `w`, finished as `how` says.
-    fn gemm(d: *const Decoder, e: mtl.ComputeEncoder, s: Shape, x: Ref, w: usize, b: usize, how: Epilogue, y: Ref, n: usize, k: usize) void {
+    /// y = bf16(x w^T + b) for w [n, k] at `w`, or with `scale` y += bf16(that * scale) (the LayerScale residual).
+    fn gemm(d: *const Decoder, e: mtl.ComputeEncoder, s: Shape, x: Ref, w: usize, b: usize, scale: ?usize, y: Ref, n: usize, k: usize) void {
         var p = s;
         p.n = @intCast(n);
         p.k = @intCast(k);
-        p.mode = @backingInt(std.meta.activeTag(how));
-        const scale = switch (how) {
-            .layer_scale => |at| at,
-            else => b,
-        };
-        d.run(e, .gemm, &.{ x, d.param(w), d.param(b), d.param(scale), y }, p, mtl.Size.of(n / 64, (s.m + 63) / 64, 1), mtl.Size.of(128, 1, 1), true);
+        p.mode = @intFromBool(scale != null);
+        d.run(e, .gemm, &.{ x, d.param(w), d.param(b), d.param(scale orelse b), y }, p, mtl.Size.of(n / 64, (s.m + 63) / 64, 1), mtl.Size.of(128, 1, 1), true);
     }
 
     /// Block `i` on the pass's stream in place.
@@ -255,56 +253,70 @@ pub const Decoder = struct {
         const rows = mtl.Size.of(s.m, 1, 1);
         const row_group = mtl.Size.of(256, 1, 1);
         d.run(e, .rms_norm, &.{ v.x, d.param(p.block(i, .norm1)), v.xn }, s, rows, row_group, true);
-        d.gemm(e, s, v.xn, p.block(i, .qkv_w), p.block(i, .qkv_b), .plain, v.wide, 3 * W, W);
+        d.gemm(e, s, v.xn, p.block(i, .qkv_w), p.block(i, .qkv_b), null, v.wide, 3 * W, W);
         d.run(e, .heads, &.{ v.wide, v.cos, v.sin, v.q, v.k, v.v }, s, mtl.Size.of(s.m, host.heads, 1), mtl.Size.of(32, 1, 1), true);
-        d.run(e, .attention, &.{ v.q, v.k, v.v, v.o }, s, mtl.Size.of((s.tokens + 31) / 32, host.heads, s.tiles), mtl.Size.of(128, 1, 1), true);
-        d.gemm(e, s, v.o, p.block(i, .out_w), p.block(i, .out_b), .{ .layer_scale = p.block(i, .scale1) }, v.x, W, W);
+        d.run(e, .attention, &.{ v.q, v.k, v.v, v.o }, s, mtl.Size.of((s.tokens + 7) / 8, host.heads, s.tiles), mtl.Size.of(256, 1, 1), true);
+        d.gemm(e, s, v.o, p.block(i, .out_w), p.block(i, .out_b), p.block(i, .scale1), v.x, W, W);
         d.run(e, .rms_norm, &.{ v.x, d.param(p.block(i, .norm2)), v.xn }, s, rows, row_group, true);
-        if (d.tensor) {
-            d.gemm(e, s, v.xn, p.block(i, .w1_w), p.block(i, .w1_b), .swiglu, v.act, F, W);
-        } else {
-            d.gemm(e, s, v.xn, p.block(i, .w1_w), p.block(i, .w1_b), .plain, v.wide, 2 * F, W);
-            d.run(e, .swiglu, &.{ v.wide, v.act }, s, mtl.Size.of(F, s.m, 1), mtl.Size.of(256, 1, 1), false);
-        }
-        d.gemm(e, s, v.act, p.block(i, .w2_w), p.block(i, .w2_b), .{ .layer_scale = p.block(i, .scale2) }, v.x, W, F);
+        d.gemm(e, s, v.xn, p.block(i, .w1_w), p.block(i, .w1_b), null, v.wide, 2 * F, W);
+        d.run(e, .swiglu, &.{ v.wide, v.act }, s, mtl.Size.of(F, s.m, 1), mtl.Size.of(256, 1, 1), false);
+        d.gemm(e, s, v.act, p.block(i, .w2_w), p.block(i, .w2_b), p.block(i, .scale2), v.x, W, F);
     }
 
     /// The decoded picture [3, 16 rows, 16 cols] (normalised) of a raw latent: tiles in batches, blended in fp32.
-    /// A `bands` sink (or null) is called as `bands.final(rows)` once the picture's first `rows` rows are final: its
-    /// passes then end at each tile row, so the sink can take a band while the GPU decodes the next.
-    pub fn decode(d: *Decoder, a: std.mem.Allocator, c: *const vae.Config, raw: []const f32, rows: usize, cols: usize, layers: usize, batch: usize, out: []f32, bands: anytype) !Timing {
+    pub fn decode(d: *Decoder, a: std.mem.Allocator, c: *const vae.Config, raw: []const f32, rows: usize, cols: usize, layers: usize, batch: usize, out: []f32) !Timing {
         const t = try host.tiles(a, c, rows, cols);
-        const banded = @TypeOf(bands) != @TypeOf(null);
-        const per = @min(batch, if (banded) t.cols.len else t.total());
+        const per = @min(batch, t.total());
         try d.prepare(raw, rows, cols, t.h, t.w, per);
         var assembly = try vae.Assembler.init(a, t.rows, t.cols, 3, out);
         const tile = try a.alloc(f32, 3 * t.h * t.w * vae.cell_pixels * vae.cell_pixels);
         const origins = try a.alloc([2]u32, per);
+        const started = mtl.clock.seconds();
         var took: Timing = .{};
+        if (t.total() == 0) return took;
+        const Pending = struct { cb: mtl.CommandBuffer, start: usize, count: usize, slot: usize };
+        var prev: ?Pending = null;
+        errdefer if (prev) |p| {
+            p.cb.wait();
+            p.cb.release();
+        };
         var k: usize = 0;
+        var slot: usize = 0;
         while (k < t.total()) {
-            const row_end = if (banded) (k / t.cols.len + 1) * t.cols.len else t.total();
-            const n = @min(per, row_end - k);
+            const n = @min(per, t.total() - k);
             for (origins[0..n], 0..) |*o, i| {
                 const at = t.at(k + i);
                 o.* = .{ @intCast(at.row), @intCast(at.col) };
             }
             if (d.give_way) |turn| took.paused += gpu_turn.yield(turn.io, turn.at);
-            const one = try d.pass(origins[0..n], .{ .to = layers });
-            took.wall += one.wall;
-            took.gpu += one.gpu;
-            const projected_rows = d.projected();
-            for (0..n) |i| {
-                try host.unpatchify(projected_rows[i * d.tokens * host.patch ..][0 .. t.h * t.w * host.patch], t.h, t.w, tile);
-                const at = t.at(k + i);
-                try assembly.place(at.r, at.c, tile);
+            const next_cb = try d.submit(origins[0..n], .{ .to = layers }, slot);
+            const next_pending: Pending = .{ .cb = next_cb, .start = k, .count = n, .slot = slot };
+            if (prev) |p| {
+                prev = next_pending;
+                took.gpu += try finish(p.cb);
+                const projected_rows = d.projectedSlot(p.slot);
+                for (0..p.count) |i| {
+                    try host.unpatchify(projected_rows[i * d.tokens * host.patch ..][0 .. t.h * t.w * host.patch], t.h, t.w, tile);
+                    const at = t.at(p.start + i);
+                    try assembly.place(at.r, at.c, tile);
+                }
+            } else {
+                prev = next_pending;
             }
             k += n;
-            if (banded and k == row_end) {
-                const r = k / t.cols.len;
-                try bands.final(if (r == t.rows.len) assembly.height else t.rows[r].start);
+            slot ^= 1;
+        }
+        if (prev) |p| {
+            prev = null;
+            took.gpu += try finish(p.cb);
+            const projected_rows = d.projectedSlot(p.slot);
+            for (0..p.count) |i| {
+                try host.unpatchify(projected_rows[i * d.tokens * host.patch ..][0 .. t.h * t.w * host.patch], t.h, t.w, tile);
+                const at = t.at(p.start + i);
+                try assembly.place(at.r, at.c, tile);
             }
         }
+        took.wall = mtl.clock.seconds() - started;
         return took;
     }
 };

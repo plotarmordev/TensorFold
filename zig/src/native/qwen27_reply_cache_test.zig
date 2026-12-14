@@ -28,15 +28,16 @@ pub fn replyBorn(keepEnd: anytype, snapshots: pc.Snapshots, live: *usize) !void 
         var s = try lanes.Stream.init(a, .{ .id = "reply", .prompt = prompt, .max_new = 100, .history_len = at });
         defer s.deinit(a);
         try s.context.appendSlice(a, tokens[at + 7 ..]);
-        keepEnd(&store, a, &s, tokens.len);
-        const newest_other = store.find(&other, &.{}, &.{}) orelse return error.NewestConversationEvicted;
-        try t.expectEqual(at, newest_other.at);
+        keepEnd(&store, false, a, &s, tokens.len);
+        const newest_other = store.find(&other, &.{}, &.{});
+        try t.expectEqual(roomy or keep_others, newest_other != null);
+        if (newest_other) |e| try t.expectEqual(at, e.at);
         const reply = store.entries.items[store.entries.items.len - 1];
         try t.expectEqual(@as(u32, tokens.len), reply.at);
         try t.expectEqual(@as(u32, at + 7), reply.born);
         try t.expectEqual(@as(usize, if (roomy) 3 else 2), store.entries.items.len);
         try t.expectEqual(store.entries.items.len, live.*);
-        if (roomy) {
+        if (roomy or !keep_others) {
             const history = store.find(prompt, &.{}, &.{}) orelse return error.HistoryEvicted;
             try t.expectEqual(at, history.at);
             const plan = try store.begin(a, prompt, at, &.{}, &.{}, null, &.{});
@@ -100,7 +101,7 @@ fn never(_: *anyopaque) bool {
     return false;
 }
 
-fn turns(keepEnd: anytype, opening: anytype, kept: bool, budget: u64) !void {
+fn turns(keepEnd: anytype, opening: anytype, kept: bool, budget: u64, full: bool) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -110,13 +111,29 @@ fn turns(keepEnd: anytype, opening: anytype, kept: bool, budget: u64) !void {
     var standing: rules.Standing = .{};
     defer standing.deinit(a);
     const rewind = rules.needsRewind(budget, Family.bytes(&f, 65536));
+    if (full) try t.expect(!rewind); // The cache, not slot 0's smaller rewind, must retain the history.
     const lengths = if (kept) [_]usize{ 34083, 34361, 34639, 34831 } else [_]usize{ 34083, 34114, 34135, 34161 };
     const warm_lengths = if (kept) [_]usize{ 34097, 34368, 34666 } else [_]usize{ 34097, 34121, 34142 };
     const expected = if (kept) [_]u32{ 0, 34338, 34616, 34807 } else [_]u32{ 0, 34078, 34109, 34130 };
+    // Each warm pass keeps a newer exact prefix than the pinned history.
+    const full_expected = [_]u32{ 0, 34097, 34121 };
     var prompt = try alloc.alloc(u32, lengths[0]);
     for (prompt, 0..) |*id, i| id.* = @intCast(i + 1);
+    if (full) {
+        var filler: [8193]u32 = undefined;
+        var seed: u32 = 900000;
+        while (store.held + Family.bytes(&f, 8192) <= budget) {
+            for (&filler, 0..) |*id, i| id.* = seed + @as(u32, @intCast(i));
+            f = .{};
+            f.advance(&filler, 8192, null, &.{}, &.{});
+            try t.expect(store.keep(&filler, 8192, null, &.{}, &.{}));
+            seed += filler.len;
+        }
+        try t.expect(store.held + Family.bytes(&f, 8192) > budget);
+    }
     var spans: []const [2]u32 = &.{};
-    for (lengths, 0..) |n, turn| {
+    const count = if (full) 3 else lengths.len;
+    for (lengths[0..count], 0..) |n, turn| {
         const history: u32 = @intCast(n - 5);
         if (kept and turn > 0) {
             const other: [129]u32 = @splat(77);
@@ -128,6 +145,11 @@ fn turns(keepEnd: anytype, opening: anytype, kept: bool, budget: u64) !void {
         }
         const plan = try begin(&store, prompt, history, if (turn == 0) 45 else @intCast(n - 23), spans);
         defer a.free(plan.marks);
+        if (full and turn > 0) {
+            try t.expectEqual(full_expected[turn], plan.from);
+            try t.expectEqual(plan.from, f.at);
+            try t.expectEqual(fresh(prompt[0..plan.from]), f.sum);
+        }
         const native = standing.plan(prompt, spans, plan.from);
         const from = switch (native) {
             .none => plan.from,
@@ -136,6 +158,11 @@ fn turns(keepEnd: anytype, opening: anytype, kept: bool, budget: u64) !void {
         errdefer std.debug.print("kept={any}, budget={d}, turn={d}, actual resume={d}, required={d}\n", .{ kept, budget, turn, from, expected[turn] });
         try t.expect(from >= expected[turn]);
         f = .{ .at = from, .sum = fresh(prompt[0..from]) };
+        if (full and turn > 0) {
+            // Near-warm marks omit history; save it explicitly to isolate the pin under test.
+            f.advance(prompt, history, null, &.{}, &.{});
+            try t.expect(store.keep(prompt, history, null, &.{}, spans));
+        }
         f.advance(prompt, n, &store, plan.marks, spans);
         try t.expectEqual(fresh(prompt), f.sum);
         const reply_len: usize = if (kept and turn == 2) 169 else 256;
@@ -149,11 +176,15 @@ fn turns(keepEnd: anytype, opening: anytype, kept: bool, budget: u64) !void {
         stream.history_len = history;
         stream.decode_spans = spans;
         try stream.context.appendSlice(a, context[n..]);
-        keepEnd(&store, a, &stream, at);
+        keepEnd(&store, false, a, &stream, at);
+        if (full) {
+            const saved = store.find(prompt[0 .. @as(usize, history) + 1], &.{}, spans) orelse return error.HistoryEvicted;
+            try t.expectEqual(history, saved.at);
+        }
         standing.rewind_at = if (rewind) history else 0;
         standing.leave(a, .{ .at = at, .prompt_len = @intCast(n), .context_len = @intCast(context.len), .fill_at = @intCast(n), .ended = true }, context, spans);
         try t.expect(store.held <= budget);
-        if (turn == 3) break;
+        if (turn + 1 == count) break;
         const warm = try alloc.alloc(u32, warm_lengths[turn]);
         @memcpy(warm[0 .. history + 4], context[0 .. history + 4]);
         for (warm[history + 4 ..], 0..) |*id, i| id.* = @intCast(60000 + turn * 100 + i);
@@ -216,11 +247,11 @@ fn priority(keepEnd: anytype, budget: u64, most: usize, both: bool) !void {
     stream.history_len = 34078;
     try stream.context.appendSlice(a, tokens[34083..]);
     f.advance(&tokens, 34338, null, &.{}, &.{});
-    keepEnd(&store, a, &stream, 34338);
+    keepEnd(&store, false, a, &stream, 34338);
     const e = store.find(&tokens, &.{}, &.{.{ 34083, 34338 }}) orelse return error.ReplyEndMissing;
     try t.expectEqual(@as(u32, 34338), e.at);
     try t.expectEqual(both, store.find(prompt, &.{}, &.{}) != null);
-    if (most >= 2) try t.expect(store.find(&other, &.{}, &.{}) != null);
+    if (most >= 2) try t.expectEqual(most >= 3, store.find(&other, &.{}, &.{}) != null);
     for (store.entries.items) |entry| try t.expectEqual(@as(u32, 0), entry.borrowers);
     try t.expect(store.held <= budget and store.entries.items.len <= most);
 }
@@ -273,7 +304,7 @@ fn shallow(keepEnd: anytype, cut: u32, borrow: bool, most: usize) !void {
     try stream.context.appendSlice(a, tokens[34083..]);
     f = .{};
     f.advance(&tokens, 34338, null, &.{}, &.{});
-    keepEnd(&store, a, &stream, 34338);
+    keepEnd(&store, false, a, &stream, 34338);
     const e = store.find(&tokens, &.{}, &.{.{ 34083, 34338 }}) orelse return error.ReplyEndMissing;
     try t.expectEqual(@as(u32, 34338), e.at);
     if (borrow) try t.expectEqual(@as(u32, 1), borrowed.borrowers);
@@ -281,19 +312,102 @@ fn shallow(keepEnd: anytype, cut: u32, borrow: bool, most: usize) !void {
     if (cut == 34078) try t.expectEqual(most >= 3, store.find(prompt, &.{}, &.{}) != null);
 }
 
+fn keepEndGeneration(keepEnd: anytype) !void {
+    const Probe = struct {
+        store: *pc.Store,
+        seen: u64 = 0,
+        fn bytes(_: *anyopaque, at: u32) u64 {
+            return 64 + @as(u64, at) * 4;
+        }
+        fn save(ptr: *anyopaque, _: ?*anyopaque, _: u32) anyerror!pc.Saved {
+            const p: *@This() = @ptrCast(@alignCast(ptr));
+            p.seen = p.store.request_gen;
+            return @ptrFromInt(8);
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) anyerror!void {}
+        fn drop(_: *anyopaque, _: pc.Saved) void {}
+    };
+    var probe: Probe = .{ .store = undefined };
+    const family: pc.Snapshots = .{ .ptr = &probe, .vtable = &.{ .bytes = Probe.bytes, .save = Probe.save, .restore = Probe.restore, .drop = Probe.drop } };
+    var store = pc.Store.init(a, family, .{ .warm = .on }, 1 << 20);
+    defer store.deinit();
+    probe.store = &store;
+    store.request_gen = 99;
+    const tokens: [120]u32 = @splat(5);
+    var stream = try lanes.Stream.init(a, .{ .id = "gen", .prompt = tokens[0..100], .max_new = 20 });
+    defer stream.deinit(a);
+    stream.reuse.generation = 7;
+    try stream.context.appendSlice(a, tokens[100..]);
+    keepEnd(&store, false, a, &stream, 119);
+    try t.expectEqual(@as(u64, 7), probe.seen);
+    try t.expectEqual(@as(u64, 99), store.request_gen);
+}
+
 pub fn exercise(keepEnd: anytype, opening: anytype) !void {
+    try keepEndGeneration(keepEnd);
     try shallow(keepEnd, 45, false, 2);
     try shallow(keepEnd, 45, true, 2);
     try shallow(keepEnd, 34078, true, 2);
     try shallow(keepEnd, 34078, true, 3);
     try geometry();
-    for ([_]u64{ 5 << 30, 8 << 30 }) |budget| for ([_]bool{ true, false }) |kept| try turns(keepEnd, opening, kept, budget);
+    for ([_]u64{ 5 << 30, 8 << 30 }) |budget| for ([_]bool{ true, false }) |kept| try turns(keepEnd, opening, kept, budget, false);
     try priority(keepEnd, 5 << 30, 64, false);
     try priority(keepEnd, 8 << 30, 1, false);
-    try priority(keepEnd, 8 << 30, 2, false);
+    try priority(keepEnd, 8 << 30, 2, true);
     try priority(keepEnd, 8 << 30, 3, true);
     const end = rules.rewindEnd(33792, 34083, 34078);
     const bank = try tf.qwen27.prompt_marks.select(33792, @intCast(end), &.{34078});
     try t.expectEqual(@as(u32, 34078), bank.end);
     try t.expectEqual(@as(usize, 0), bank.count);
+}
+
+pub fn fullCache(keepEnd: anytype, opening: anytype) !void {
+    try turns(keepEnd, opening, false, 16 << 30, true);
+}
+
+/// Kept states of a fake family whose bytes grow as the 27B's K/V rows (64 KiB a token); `saved` is never read.
+const FakeStates = struct {
+    live: usize = 0,
+    fn bytes(_: *anyopaque, at: u32) u64 {
+        return @as(u64, at) << 16;
+    }
+    fn save(ptr: *anyopaque, _: ?*anyopaque, at: u32) anyerror!pc.Saved {
+        const f: *FakeStates = @ptrCast(@alignCast(ptr));
+        f.live += 1;
+        return @ptrFromInt(@as(usize, at) << 4);
+    }
+    fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) anyerror!void {}
+    fn drop(ptr: *anyopaque, _: pc.Saved) void {
+        const f: *FakeStates = @ptrCast(@alignCast(ptr));
+        f.live -= 1;
+    }
+};
+
+/// A reply's end, born with its prompt (its history mark outlives it); on a pulled prefix, only with TF_PREFILL_KEEP.
+pub fn born(keepEnd: anytype) !void {
+    const gpa = t.allocator;
+    const at: u32 = 5000; // a history mark at 5000 tokens, then a 7-token generation prompt and a 100-token reply
+    var fake: FakeStates = .{};
+    var store = pc.Store.init(gpa, .{ .ptr = &fake, .vtable = &.{ .bytes = FakeStates.bytes, .save = FakeStates.save, .restore = FakeStates.restore, .drop = FakeStates.drop } }, .{ .warm = .on }, (3 * at + 100) << 16);
+    defer store.deinit();
+    var other: [at + 7]u32 = undefined; // another conversation's prompt, its history kept first
+    for (&other, 0..) |*x, i| x.* = @intCast(i);
+    try t.expect(store.keep(&other, at, null, &.{}, &.{}));
+    var tokens: [at + 107]u32 = undefined;
+    for (&tokens, 0..) |*x, i| x.* = @intCast(1_000_000 + i);
+    const prompt = tokens[0 .. at + 7];
+    try t.expect(store.keep(prompt, at, null, &.{}, &.{}));
+    var s = try lanes.Stream.init(gpa, .{ .id = "reply", .prompt = prompt, .max_new = 100 });
+    defer s.deinit(gpa);
+    try s.context.appendSlice(gpa, tokens[at + 7 ..]);
+    keepEnd(&store, false, gpa, &s, tokens.len); // keep main's reply priority: the older history goes when both do not fit
+    try t.expect(store.find(&other, &.{}, &.{}) != null);
+    try t.expect(store.find(prompt, &.{}, &.{}) == null);
+    try t.expectEqual(@as(u32, at + 7), store.entries.items[1].born);
+    try t.expectEqual(@as(usize, 2), fake.live);
+    s.reuse.remote = true; // a reply on a pulled prefix (#1594 step 2b): with TF_PREFILL_KEEP off, never kept
+    keepEnd(&store, false, gpa, &s, tokens.len - 1);
+    try t.expectEqual(@as(u64, 3), store.counts.kept);
+    keepEnd(&store, true, gpa, &s, tokens.len - 1); // with it on, kept and marked remote
+    try t.expect(store.entries.items[store.entries.items.len - 1].remote and !store.keep_remote);
 }

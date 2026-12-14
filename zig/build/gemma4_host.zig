@@ -1,11 +1,19 @@
 //! Safe host targets. Recording fixtures execute no GPU call; compile objects use only embedded source strings.
 const std = @import("std");
 pub fn tests(b: *std.Build, sources: *std.Build.Module) *std.Build.Step {
+    const rope_root = b.createModule(.{ .root_source_file = b.path("zig/gemma4_rope_host.zig"), .target = b.graph.host, .link_libc = true });
+    const rope_opts = b.addOptions();
+    rope_opts.addOption(bool, "negative", b.option(bool, "rope-negative", "Require canonical words from the unopted legacy table as a negative control") orelse false);
+    rope_root.addOptions("rope_gate", rope_opts);
+    const rope_run = b.addRunArtifact(b.addTest(.{ .root_module = rope_root, .filters = &.{"Gemma RoPE:"} }));
+    rope_run.has_side_effects = true;
+    b.step("test-gemma4-rope-host", "Actual Gemma rotary table dispatch with canonical opt-in and legacy defaults").dependOn(&rope_run.step);
     const parts = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/gemma4/model_parts_test.zig"), .target = b.graph.host }) }));
     parts.has_side_effects = true;
     b.step("test-gemma4-load-parts-host", "Production late constructor with faulting GPU boundary").dependOn(&parts.step);
     const owner_fake = b.createModule(.{ .root_source_file = b.path("zig/gemma4_inert_metal.zig"), .target = b.graph.host });
     const owners = b.createModule(.{ .root_source_file = b.path("zig/gemma4_owners_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = owner_fake }, .{ .name = "kernel_sources", .module = sources } } });
+    owners.addImport("core", owners); // checkpoint_metal.zig reaches its shard file cache through `core`
     const owner_run = b.addRunArtifact(b.addTest(.{ .root_module = owners }));
     owner_run.has_side_effects = true;
     b.step("test-gemma4-owners-host", "Actual Gemma ownership boundaries without a GPU").dependOn(&owner_run.step);
@@ -23,12 +31,14 @@ pub fn tests(b: *std.Build, sources: *std.Build.Module) *std.Build.Step {
     b.step("test-gemma4-config", "Real Gemma parser fixtures without GPU dependencies").dependOn(&config_run.step);
     const fake = b.createModule(.{ .root_source_file = b.path("zig/gemma4_recording_metal.zig"), .target = b.graph.host });
     const root = b.createModule(.{ .root_source_file = b.path("zig/gemma4_shared_affine_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = fake }, .{ .name = "kernel_sources", .module = sources } } });
+    root.addImport("core", root); // checkpoint_metal.zig reaches its shard file cache through `core`
     const filter = b.option([]const u8, "gemma4-host-filter", "One portable shared affine regression");
     const run = b.addRunArtifact(b.addTest(.{ .root_module = root, .filters = if (filter) |f| &.{f} else &.{} }));
     run.has_side_effects = true;
     b.step("test-gemma4-affine-host", "Record actual shared dispatch without devices or shader compilation").dependOn(&run.step);
     const head_fake = b.createModule(.{ .root_source_file = b.path("zig/gemma4_head_metal.zig"), .target = b.graph.host });
     const head_root = b.createModule(.{ .root_source_file = b.path("zig/gemma4_head_test.zig"), .target = b.graph.host, .imports = &.{ .{ .name = "metal", .module = head_fake }, .{ .name = "kernel_sources", .module = sources } } });
+    head_root.addImport("core", head_root); // checkpoint_metal.zig reaches its shard file cache through `core`
     const head_run = b.addRunArtifact(b.addTest(.{ .root_module = head_root }));
     head_run.has_side_effects = true;
     b.step("test-gemma4-prompt-head-host", "Last prompt-row and decode projection bindings against synthetic layer logits").dependOn(&head_run.step);
@@ -41,7 +51,7 @@ pub fn tests(b: *std.Build, sources: *std.Build.Module) *std.Build.Step {
     return family_step;
 }
 
-pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.Module, lanes: *std.Build.Module, sources: *std.Build.Module) void {
+pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.Module, _: *std.Build.Module, sources: *std.Build.Module) void {
     const runner = b.createModule(.{ .root_source_file = b.path("zig/tests/contract/metal_main.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "contract", .module = @import("kernel_contract.zig").module(b, b.graph.host, .debug) } } });
     runner.addImport("h3_kernels", b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/h3/kernels.zig") }));
     runner.addAnonymousImport("ling_metal", .{ .root_source_file = b.path("zig/kernels/metal/ling/sources.zig") });
@@ -53,9 +63,10 @@ pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.M
     _ = contract_object.getEmittedBin();
     b.step("compile-gemma4-contract-host", "Compile normal contract runner, family hooks and reflection without a metallib").dependOn(&contract_object.step);
     b.step("test-glm-disk-charge-host", "Actual GLM snapshot save/read byte accounting without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{"GLM disk charge:"} })).step);
-    const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
+    const api = engine.import_table.get("engine_api").?;
     @import("disk_identity_host.zig").metal(b, metal, engine, api);
     const identity_root = b.createModule(.{ .root_source_file = b.path("zig/persistence_identity_test.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "engine_api", .module = api } } });
+    identity_root.addImport("tensorfold", identity_root);
     const identity_filter = b.option([]const u8, "persistence-identity-filter", "One persisted-state identity regression");
     const identity_run = b.addRunArtifact(b.addTest(.{ .root_module = identity_root, .filters = if (identity_filter) |f| &.{f} else &.{"persistence identity:"} }));
     identity_run.has_side_effects = true;

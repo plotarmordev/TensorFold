@@ -119,6 +119,19 @@ npm run verify    # non-build preflight: tests + typecheck + git diff checks
 `npm test` includes guards that fail when a `*.test.ts`, `*.test.tsx`, or `*.test.mjs` file is not
 wired into the main test suite, or when source/docs contain non-placeholder email addresses.
 
+To check transcript keyboard navigation, start the browser demo from `app/` with
+`npm run dev:web` (on PowerShell, set `$env:VONTRA_NO_ELECTRON = '1'` and run `npm run dev`).
+In another terminal in `app/`, run this standalone check with Playwright and Chromium available locally:
+
+```bash
+node scripts/check-transcript-keyboard.mjs http://127.0.0.1:5173/
+```
+
+Use the demo's actual port. If Playwright is installed outside `app/`, pass its absolute module
+path as the next argument. You can pass a Chromium executable path as the final argument.
+The check verifies Tab and Page Down on an overflowing transcript and skips the transcript
+in the tab order when it is empty.
+
 ### Phone control from chat
 
 Open **Phone** beside the model picker in a chat, refresh devices and connect your phone.
@@ -166,6 +179,18 @@ in this beta, including previously saved On choices and old API enable calls. Lo
 serving remain available; independently configured servers and the standalone CLI keep their
 own settings. Changing a supported engine mode restarts a loaded model and is blocked while
 managed local work or a learning checkpoint save is active.
+
+**Settings → Engine advanced → Control vector** accepts an operator-supplied file and
+strength for non-refusal style or topic steering. It stays off until enabled and
+requires an engine advertising `--glp`; only additive vectors are supported.
+The engine validates the file and reports its exact SHA-256 and that replies are
+steered at startup. The app ships no derived vectors or semantic measurements.
+
+`engine/service.ts` coordinates the supervisor and feature changes.
+`installed-models.ts` owns the installed view and its cache; `model-downloads.ts`
+owns queued pulls and guarded cache removal. Downloads use the service's installed
+view so cache-cleanup admission remains shared. Engine and composer-draft IPC
+groups live in `electron/preload/`, retaining their channels and unsubscribe ownership.
 
 **Settings → Voice → Kokoro** downloads a pinned, checksum-verified 92 MB speech model;
 subsequent playback runs offline in a managed native CPU worker. This version offers American

@@ -34,7 +34,7 @@ test "GLM EXL3: Mia-AiLab's 4-bit block and a mixed block without bits pass; oth
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"avg_bits\": 0.5, \"codebook\": \"mcg\"}}", &why));
     try testing.expectEqualStrings("EXL3 averaging 0.5 bits: the CUDA family reads mcg experts of 1 to 8 bits", why.text());
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"text_config\": {\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4, \"codebook\": \"mul1\"}}}", &why));
-    try testing.expectEqualStrings("EXL3 codebook \"mul1\": the CUDA family reads \"mcg\"", why.text());
+    try testing.expectEqualStrings(x3.mul1_refusal, why.text());
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"avg_bits\": 3.5}}", &why));
     try testing.expectEqualStrings("EXL3 codebook null: the CUDA family reads \"mcg\"", why.text());
 }
@@ -48,7 +48,7 @@ test "GLM EXL3: a trellis's last dimension gives whole-bit mcg widths from 1 to 
 }
 
 /// A checkpoint in memory and device uploads recorded on the host, as cuda_weights' loader is to `load`.
-const Mock = struct {
+pub const Mock = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     tensors: std.StringHashMapUnmanaged(Tensor) = .empty,
@@ -60,16 +60,20 @@ const Mock = struct {
 
     const Put = struct { name: []const u8, bytes: []const u8, ptr: u64 };
 
-    fn init(gpa: std.mem.Allocator) Mock {
+    pub fn init(gpa: std.mem.Allocator) Mock {
         return .{ .gpa = gpa, .arena = .init(gpa) };
     }
-    fn deinit(m: *Mock) void {
+    pub fn deinit(m: *Mock) void {
         m.host.deinit(m.gpa);
         m.arena.deinit();
     }
     pub fn get(m: *Mock, comptime fmt: []const u8, args: anytype) !Tensor {
         m.last = try std.fmt.bufPrint(&m.name_buf, fmt, args);
         return m.tensors.get(m.last) orelse error.MissingTensor;
+    }
+    pub fn has(m: *Mock, comptime fmt: []const u8, args: anytype) !bool {
+        var buf: [192]u8 = undefined;
+        return m.tensors.contains(try std.fmt.bufPrint(&buf, fmt, args));
     }
     pub fn put(m: *Mock, comptime fmt: []const u8, args: anytype) !u64 {
         const a = m.arena.allocator();
@@ -79,13 +83,13 @@ const Mock = struct {
         m.host.clearRetainingCapacity();
         return ptr;
     }
-    fn add(m: *Mock, name: []const u8, dtype: core.checkpoint.DType, shape: []const usize, bytes: []const u8) !void {
+    pub fn add(m: *Mock, name: []const u8, dtype: core.checkpoint.DType, shape: []const usize, bytes: []const u8) !void {
         const a = m.arena.allocator();
         var t: Tensor = .{ .dtype = dtype, .rank = @intCast(shape.len), .shape = @splat(0), .bytes = try a.dupe(u8, bytes) };
         @memcpy(t.shape[0..shape.len], shape);
         try m.tensors.put(a, try a.dupe(u8, name), t);
     }
-    fn find(m: *const Mock, name: []const u8) ?Put {
+    pub fn find(m: *const Mock, name: []const u8) ?Put {
         for (m.puts.items) |p| if (std.mem.eql(u8, p.name, name)) return p;
         return null;
     }
@@ -176,7 +180,7 @@ test "GLM EXL3: a mixed layer (3-bit gate and up, 4-bit down) loads each width's
         var m = Mock.init(gpa);
         defer m.deinit();
         try synth(&m, prng.random(), 4, count, dims, inter, k2s, true);
-        const w = try x3.load(&m, 4, count, dims, inter, cut);
+        const w = try x3.load(&m, 4, count, dims, inter, cut, false);
         try expectUploads(&m, w, 4, count, dims, inter, cut, k2s);
         try testing.expectEqual(@as(u32, 6), w.uniform_gu);
         try testing.expectEqual(@as(u32, 8), w.uniform_d);
@@ -205,7 +209,7 @@ test "GLM EXL3: widths that differ by expert and projection keep their own offse
     defer m.deinit();
     try synth(&m, prng.random(), 9, count, 256, 256, k2s, false);
     const cut: Span = .{ .lo = 128, .hi = 256 };
-    const w = try x3.load(&m, 9, count, 256, 256, cut);
+    const w = try x3.load(&m, 9, count, 256, 256, cut, false);
     try expectUploads(&m, w, 9, count, 256, 256, cut, k2s);
     try testing.expectEqual(@as(u32, 0), w.uniform_gu);
     try testing.expectEqual(@as(u32, 0), w.uniform_d);
@@ -214,6 +218,30 @@ test "GLM EXL3: widths that differ by expert and projection keep their own offse
     const l = x3.layer(w, count, 256, 128, 10);
     try testing.expect(l.uniform_k2 == 0 and l.uniform_k2_gu == 0 and l.uniform_k2_d == 0);
     try testing.expect(!cuda.exl3_experts.prompt.eligible(l));
+}
+
+test "GLM EXL3: full GLM-5.3's 2-, 3- and 4-bit experts take the prompt kernels a width each; gate apart from up does not" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const count = 4;
+    const g = [count]u32{ 6, 4, 6, 8 };
+    const d = [count]u32{ 6, 6, 4, 6 };
+    const cut: Span = .{ .lo = 0, .hi = 256 };
+    for ([_]bool{ true, false }) |alike| {
+        const u = if (alike) g else [count]u32{ 6, 6, 6, 8 };
+        const k2s: [3][]const u32 = .{ &g, &u, &d };
+        var m = Mock.init(gpa);
+        defer m.deinit();
+        try synth(&m, prng.random(), 5, count, 256, 256, k2s, false);
+        const w = try x3.load(&m, 5, count, 256, 256, cut, true);
+        try expectUploads(&m, w, 5, count, 256, 256, cut, k2s);
+        try testing.expectEqual(@as(u32, if (alike) 1 << 4 | 1 << 6 | 1 << 8 else 0), w.mixed_gu);
+        try testing.expectEqual(@as(u32, 1 << 4 | 1 << 6), w.mixed_d);
+        const l = x3.layer(w, count, 256, 256, 10);
+        try testing.expectEqual(alike, cuda.exl3_experts.prompt.eligible(l));
+        const flash = try x3.load(&m, 5, count, 256, 256, cut, false); // GLM-5.3-Flash keeps its compact path
+        try testing.expect(flash.mixed_gu == 0 and flash.mixed_d == 0);
+    }
 }
 
 test "GLM EXL3: a trellis at a width the kernels do not read, or of the wrong shape, is refused with its reason" {
@@ -310,7 +338,7 @@ test "GLM EXL3: a 4-bit layer uploads upstream's bytes, names and pointers, and 
         defer old.deinit();
         old.tensors = m.tensors;
         const want = try upstream4(&old, 3, count, 256, 512, cut);
-        const got = try x3.load(&m, 3, count, 256, 512, cut);
+        const got = try x3.load(&m, 3, count, 256, 512, cut, false);
         try testing.expectEqual(old.puts.items.len, m.puts.items.len);
         for (old.puts.items, m.puts.items) |a, b| {
             try testing.expectEqualStrings(a.name, b.name);

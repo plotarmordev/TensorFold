@@ -2,6 +2,8 @@
 const std = @import("std");
 const unicode = @import("unicode.zig");
 const regex = @import("regex.zig");
+const fast_split = @import("fast_split.zig");
+const precompiled = @import("precompiled.zig");
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -111,6 +113,8 @@ pub const Normalizer = union(enum) {
     replace: struct { pattern: Pattern, content: []const u8 },
     prepend: []const u8,
     strip: struct { left: bool, right: bool },
+    precompiled: precompiled.Map,
+    spiece: precompiled.SentencePiece,
 
     /// Only operations known to preserve every byte position can reuse an incoming request mask.
     pub fn preservesBytes(n: *const Normalizer) bool {
@@ -133,6 +137,12 @@ pub const Normalizer = union(enum) {
         if (std.mem.eql(u8, kind, "NFKD")) return .nfkd;
         if (std.mem.eql(u8, kind, "Replace")) return .{ .replace = .{ .pattern = try Pattern.parse(a, field(v, "pattern")), .content = string(v, "content") orelse return error.InvalidTokenizer } };
         if (std.mem.eql(u8, kind, "Prepend")) return .{ .prepend = string(v, "prepend") orelse return error.InvalidTokenizer };
+        if (std.mem.eql(u8, kind, "Precompiled")) {
+            const text = string(v, "precompiled_charsmap") orelse return error.InvalidTokenizer;
+            // HF tokenizers treats an empty charsmap as the identity normalizer.
+            if (text.len == 0) return .{ .sequence = &.{} };
+            return .{ .precompiled = try precompiled.Map.parse(try precompiled.Map.decodeBase64(a, text)) };
+        }
         if (std.mem.eql(u8, kind, "Strip")) return .{ .strip = .{ .left = flag(v, "strip_left", true), .right = flag(v, "strip_right", true) } };
         return error.UnsupportedNormalizer;
     }
@@ -143,6 +153,7 @@ pub const Normalizer = union(enum) {
                 if (step.hasForms()) break true;
             } else false,
             .nfc, .nfd, .nfkc, .nfkd => true,
+            .precompiled, .spiece => true,
             else => false,
         };
     }
@@ -197,6 +208,14 @@ pub const Normalizer = union(enum) {
                 zero.* = @min(zero.* -| start, end - start);
                 return s[start..end];
             },
+            .precompiled => |m| {
+                zero.* = 0;
+                return m.apply(ctx.a, s);
+            },
+            .spiece => |norm| {
+                zero.* = 0;
+                return norm.apply(ctx.a, s);
+            },
         }
     }
 };
@@ -231,7 +250,7 @@ fn scheme(v: Value) Error!Scheme {
 
 pub const PreTokenizer = union(enum) {
     sequence: []const PreTokenizer,
-    split: struct { pattern: Pattern, behavior: Behavior, invert: bool },
+    split: struct { pattern: Pattern, behavior: Behavior, invert: bool, fast_split: ?fast_split.Kind = null },
     byte_level: struct { add_prefix_space: bool, regex: ?regex.Regex },
     metaspace: struct { replacement: []const u8, scheme: Scheme, split: bool },
     whitespace_split,
@@ -245,7 +264,9 @@ pub const PreTokenizer = union(enum) {
             const index = for (names, 0..) |n, i| {
                 if (std.mem.eql(u8, n, name)) break i;
             } else return error.InvalidTokenizer;
-            return .{ .split = .{ .pattern = try Pattern.parse(a, field(v, "pattern")), .behavior = @fromBackingInt(@intCast(index)), .invert = flag(v, "invert", false) } };
+            const pat_val = field(v, "pattern");
+            const split_kind = if (pat_val) |pv| (if (string(pv, "Regex")) |rs| fast_split.detect(rs) else null) else null;
+            return .{ .split = .{ .pattern = try Pattern.parse(a, pat_val), .behavior = @fromBackingInt(@intCast(index)), .invert = flag(v, "invert", false), .fast_split = split_kind } };
         }
         if (std.mem.eql(u8, kind, "ByteLevel"))
             return .{ .byte_level = .{ .add_prefix_space = flag(v, "add_prefix_space", true), .regex = if (flag(v, "use_regex", true)) try regex.Regex.compile(a, gpt2_pattern) else null } };

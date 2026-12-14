@@ -53,6 +53,7 @@ pub const Backend = struct {
     images: ?Images = null, // --vision: the tower's rows for a stream's images; null: an image stream fails
     grammar: grammar.Masks, // structured output: the rounds' mask rows and first rows
     unwrap_snapshot: ?*const fn (*anyopaque) *snap.State = null,
+    taps: bool = false, // a prompt call runs past up to marks.MARKS marks and keeps them, as the driver does
     times: RoundTimes = .{}, // FZ_ROUND_TIMES=1: a shared round's phases
     fence: ?mtl.counters.Fence = null, // orders a round's state copies before its forward in one command buffer
     packed_drafts: batch_draft.State = .{}, // every stream's draft steps packed into one pass a step (FZ_BATCH_MTP_ROWS=0: off)
@@ -70,19 +71,15 @@ pub const Backend = struct {
         }
         var masks = try grammar.Masks.init(e.r.device);
         errdefer masks.deinit(gpa);
-        const hidden = try e.r.device.buffer(fz.MAXR * fz.WIDE * 2, fz.opts);
-        const env = struct {
-            fn on(name: [*:0]const u8) bool {
-                return if (std.c.getenv(name)) |v| v[0] == '1' else false;
-            }
-        };
-        return .{ .gpa = gpa, .e = e, .primary = e.m, .sessions = sessions, .hidden = .{ .b = hidden }, .grammar = masks, .chain_drafts = env.on("FZ_BATCH_MTP_CHAIN"), .serial_drafts = env.on("FZ_BATCH_MTP_SERIAL"), .overlap = if (std.c.getenv("FZ_VERIFY_OVERLAP")) |v| v[0] != '0' else true, .times = RoundTimes.init(), .fence = if (std.c.getenv("FZ_SETTLE_SYNC") == null) mtl.counters.Fence.init(e.r.device) catch null else null };
+        const hidden = try e.r.device.buffer(fz.MAXR * e.r.shape.wide() * 2, fz.opts);
+        const env = @import("sys").environment;
+        const chain = try env.read(bool, "FZ_BATCH_MTP_CHAIN", false);
+        const serial = try env.read(bool, "FZ_BATCH_MTP_SERIAL", false);
+        const overlap = try env.read(bool, "FZ_VERIFY_OVERLAP", true);
+        const sync = try env.read(?bool, "FZ_SETTLE_SYNC", null);
+        return .{ .gpa = gpa, .e = e, .primary = e.m, .sessions = sessions, .hidden = .{ .b = hidden }, .grammar = masks, .chain_drafts = chain, .serial_drafts = serial, .overlap = overlap, .times = RoundTimes.init(), .fence = if (sync == null) mtl.counters.Fence.init(e.r.device) catch null else null };
     }
-
-    /// Times shared-round costs on the last free session, or leaves them unpriced when it cannot fit.
-    pub fn timeCosts(b: *Backend) !void {
-        return batch_costs.timeCosts(b);
-    }
+    pub const timeCosts = batch_costs.timeCosts;
 
     pub fn deinit(b: *Backend) void {
         b.packed_drafts.deinit(b.e.r);
@@ -106,19 +103,14 @@ pub const Backend = struct {
     }
 
     pub const facts = batch_costs.facts;
-
     pub fn self(ptr: *anyopaque) *Backend {
         return @ptrCast(@alignCast(ptr));
     }
     pub fn session(b: *Backend, s: *Stream) !*Session {
         return &b.sessions[b.by.get(s) orelse return error.UnknownStream];
     }
-    pub fn settle(b: *Backend) !void {
-        return batch_settle.now(b);
-    }
-
+    pub const settle = batch_settle.now;
     const Binding = @import("session_binding.zig").Binding;
-
     pub fn bind(b: *Backend, session_: *Session) !Binding {
         return @import("session_binding.zig").bind(b.e, session_);
     }
@@ -315,10 +307,12 @@ pub const Backend = struct {
         s.m.state = 0;
         s.m.state_row = 0;
         s.m.ple.hist = .{ ctx[at - 2], ctx[at - 1] };
-        s.m.mtp.pos = at;
-        s.m.mtp.drafted = 0;
-        s.m.mtp.pooled_n = @min(s.m.mtp.pooled_n, at / 4); // blocks the rounds pooled are pooled again here
-        for (&s.m.layers) |*l| if (!l.linear) {
+        if (s.m.has_mtp) {
+            s.m.mtp.pos = at;
+            s.m.mtp.drafted = 0;
+            s.m.mtp.pooled_n = @min(s.m.mtp.pooled_n, at / 4); // blocks the rounds pooled are pooled again here
+        }
+        for (s.m.activeLayers()) |*l| if (!l.linear) {
             l.pooled_n = @min(l.pooled_n, at / 4);
         };
         s.held_n = 0;
@@ -346,10 +340,11 @@ pub const Backend = struct {
     }
 
     pub fn outputs(b: *Backend, s: *Session, row: usize) void {
+        const cs_row, const so_row = .{ b.e.r.shape.csRowBytes(), b.e.r.shape.soRowBytes() };
         var li: usize = 0;
-        for (&s.m.layers) |*l| if (l.linear) {
-            l.cs[1] = .{ .b = b.e.o_cs, .off = (li * fz.MAXR + row) * fz.CS_ROW };
-            l.so[1] = .{ .b = b.e.o_so, .off = (li * fz.MAXR + row) * fz.SO_ROW };
+        for (s.m.activeLayers()) |*l| if (l.linear) {
+            l.cs[1] = .{ .b = b.e.o_cs, .off = (li * fz.MAXR + row) * cs_row };
+            l.so[1] = .{ .b = b.e.o_so, .off = (li * fz.MAXR + row) * so_row };
             li += 1;
         };
     }
@@ -427,7 +422,7 @@ pub const Backend = struct {
         b.times.commit();
         try b.primary.finish(cb);
         b.times.end(cb, false, plan.total, windows.len);
-        Session.copy(b.primary.last, b.hidden, plan.total * fz.WIDE * 2);
+        Session.copy(b.primary.last, b.hidden, plan.total * b.e.r.shape.wide() * 2);
         for (out, 0..) |o, i| @memcpy(o.sampled, t.picks.b.slice(u32, plan.total)[plan.starts[i]..][0..o.sampled.len]);
         b.window_count += 1;
         if (windows.len > 1) b.shared_count += 1;
@@ -445,6 +440,7 @@ pub const Backend = struct {
 
     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const b = self(ptr);
+        if (!b.primary.has_mtp) return error.DraftOutOfStep;
         if (!b.serial_drafts) return b.draftTogether(requests);
         for (requests) |r| {
             const pool = mtl.objc.Pool.push();
@@ -461,7 +457,7 @@ pub const Backend = struct {
             } else r.follow;
             const hidden = if (r.rows) |path| blk: {
                 try s.round.draft(r.start, path, follow.len);
-                break :blk b.hidden.at(s.row0 * fz.WIDE * 2);
+                break :blk b.hidden.at(s.row0 * b.e.r.shape.wide() * 2);
             } else s.last;
             const old = try b.bind(s);
             defer old.restore(b.e);
@@ -512,14 +508,14 @@ pub const Backend = struct {
             if (follows[k].len == 0) return error.DraftOutOfStep;
             hiddens[k] = if (r.rows) |path| blk: {
                 try s.round.draft(r.start, path, follows[k].len);
-                break :blk b.hidden.at(s.row0 * fz.WIDE * 2);
+                break :blk b.hidden.at(s.row0 * b.e.r.shape.wide() * 2);
             } else s.last;
             if (follows[k].len > fz.MAXR) { // all but the last MAXR rows absorbed first, on their own
                 const cut = follows[k].len - fz.MAXR;
                 const old = try b.bind(s);
                 defer old.restore(b.e);
                 _ = try s.m.mtpAbsorb(follows[k][0..cut], hiddens[k]);
-                hiddens[k] = hiddens[k].at(cut * fz.WIDE * 2);
+                hiddens[k] = hiddens[k].at(cut * b.e.r.shape.wide() * 2);
                 follows[k] = follows[k][cut..];
                 b.draft_waits += (cut + fz.MAXR - 1) / fz.MAXR;
             }
@@ -563,11 +559,11 @@ pub const Backend = struct {
     }
 
     pub fn snapBytes(ptr: *anyopaque, at: u32) u64 {
-        return self(ptr).e.snap_pool.size(snap.bytes(at));
+        const b = self(ptr);
+        return b.e.snap_pool.size(snap.bytesFor(b.e.r.shape, b.e.m.has_mtp, at));
     }
     pub fn snapCharged(_: *anyopaque, saved: *anyopaque) u64 {
-        const state: *snap.State = @ptrCast(@alignCast(saved));
-        return state.cap;
+        return @as(*snap.State, @ptrCast(@alignCast(saved))).cap;
     }
     pub fn snapSpare(ptr: *anyopaque) u64 {
         return self(ptr).e.snap_pool.spare();
@@ -576,7 +572,8 @@ pub const Backend = struct {
         self(ptr).e.snap_pool.trim(room);
     }
     pub fn snapReuses(ptr: *anyopaque, at: u32) bool {
-        return self(ptr).e.snap_pool.fits(snap.bytes(at));
+        const b = self(ptr);
+        return b.e.snap_pool.fits(snap.bytesFor(b.e.r.shape, b.e.m.has_mtp, at));
     }
     pub fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const b = self(ptr);

@@ -17,7 +17,7 @@ pub const gemm = gm;
 
 const Ref = gm.Ref;
 const chunk_rows: u32 = 1024; // sequence rows a projection pass multiplies at once (the fp32 sums' scratch)
-const score_bytes: usize = 256 << 20; // the attention scores' fp32 scratch
+const score_bytes: usize = 256 << 20; // the attention scores' bf16 scratch
 
 pub const Options = struct {
     /// The most image tokens one encode takes (--vision's image budget): the scratch is sized for it.
@@ -73,12 +73,12 @@ pub const Tower = struct {
     qchunk: u32,
     follow: ?mtl.ResidencySet.Follow = null,
 
-    /// The tower from `dir`'s checkpoint (the shards holding model.visual.*), sized for `opts.max_tokens` image tokens.
+    /// The tower from `dir`'s checkpoint (model.visual.* or model.vision_tower.*), sized for `opts.max_tokens`.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, device: mtl.Device, queue: mtl.Queue, cfg: *const config.Config, opts: Options) !*Tower {
         var checkpoint = ck.Checkpoint.init(gpa);
         errdefer checkpoint.deinit();
         try geometry(cfg.vision, opts);
-        try readShards(&checkpoint, io, dir, device);
+        try readShards(&checkpoint, io, dir, device, cfg.quant == .mlx_affine4);
         const t = try loadFromCheckpoint(gpa, device, queue, cfg, opts, &checkpoint);
         t.owned = checkpoint;
         return t;
@@ -93,12 +93,12 @@ pub const Tower = struct {
         t.* = .{ .gpa = gpa, .device = device, .queue = queue, .cfg = v, .max_tokens = opts.max_tokens, .lib = undefined, .gemm = .{}, .glue = undefined, .layers = &.{}, .patch_w = undefined, .pos_table = undefined, .cls = undefined, .cls_pos = undefined, .pre_w = undefined, .pre_b = undefined, .proj_in = undefined, .proj_out = undefined, .scratch = undefined, .qchunk = 0 };
         t.layers = try gpa.alloc(Layer, v.layers);
         errdefer gpa.free(t.layers);
-        try t.bind(checkpoint);
+        try t.bind(checkpoint, cfg.quant == .mlx_affine4);
         const src = try frags.source(device, gpa, sources.vision);
         defer gpa.free(src);
         t.lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         errdefer t.lib.deinit();
-        t.gemm = try gm.Gemm.init(device, t.lib, &.{ .bf16_nt, .bf16f_nt, .f32_nt, .f32_nn });
+        t.gemm = try gm.Gemm.init(device, t.lib, &.{ .bf16_nt, .bf16f_nt, .score_nt, .prob_nn });
         errdefer t.gemm.deinit();
         var made: usize = 0;
         errdefer for (t.glue[0..made]) |p| p.deinit();
@@ -128,7 +128,8 @@ pub const Tower = struct {
     }
 
     /// Reads the shards that hold the tower's tensors into the tower's own checkpoint.
-    fn readShards(checkpoint: *ck.Checkpoint, io: std.Io, dir: []const u8, device: mtl.Device) !void {
+    fn readShards(checkpoint: *ck.Checkpoint, io: std.Io, dir: []const u8, device: mtl.Device, mlx: bool) !void {
+        const prefix = if (mlx) "model.vision_tower." else "model.visual.";
         const gpa = checkpoint.allocator;
         const index_path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
         defer gpa.free(index_path);
@@ -147,7 +148,7 @@ pub const Tower = struct {
             if (map != .object) return error.BadCheckpointIndex;
             var it = map.object.iterator();
             while (it.next()) |e| {
-                if (!std.mem.startsWith(u8, e.key_ptr.*, "model.visual.") or e.value_ptr.* != .string) continue;
+                if (!std.mem.startsWith(u8, e.key_ptr.*, prefix) or e.value_ptr.* != .string) continue;
                 const name = e.value_ptr.string;
                 const seen = for (files.items) |f| {
                     if (std.mem.eql(u8, f, name)) break true;
@@ -161,7 +162,7 @@ pub const Tower = struct {
             defer gpa.free(joined);
             const path = try gpa.dupeSentinel(u8, joined, 0);
             defer gpa.free(path);
-            try checkpoint.addFileSelected(device, path, "", "model.visual.");
+            try checkpoint.addFileSelected(device, path, "", prefix);
         }
     }
 
@@ -174,43 +175,43 @@ pub const Tower = struct {
         return .{ .buf = x.buffer, .off = x.offset };
     }
 
-    fn layerTensor(checkpoint: *const ck.Checkpoint, i: usize, comptime tail: []const u8, dims: []const usize) !Ref {
+    fn layerTensor(checkpoint: *const ck.Checkpoint, mlx: bool, i: usize, tail: []const u8, dims: []const usize) !Ref {
         var name_buf: [128]u8 = undefined;
-        return tensor(checkpoint, try std.fmt.bufPrint(&name_buf, "model.visual.backbone.layers.{d}." ++ tail, .{i}), dims);
+        const pre = if (mlx) "model.vision_tower.layers." else "model.visual.backbone.layers.";
+        return tensor(checkpoint, try std.fmt.bufPrint(&name_buf, "{s}{d}.{s}", .{ pre, i, tail }), dims);
     }
 
-    fn bind(t: *Tower, checkpoint: *const ck.Checkpoint) !void {
+    fn bind(t: *Tower, checkpoint: *const ck.Checkpoint, mlx: bool) !void {
         const v = t.cfg;
         const h: usize = v.hidden;
         const ff: usize = h * v.mlp_ratio;
-        const pre = "model.visual.backbone.";
-        t.patch_w = try tensor(checkpoint, pre ++ "embeddings.patch_embedding.weight", &.{ h, image.patch_width });
-        t.pos_table = try tensor(checkpoint, pre ++ "embeddings.position_embedding", &.{ @as(usize, v.grid) * v.grid, h });
-        t.cls = try tensor(checkpoint, pre ++ "embeddings.class_embedding", &.{h});
-        t.cls_pos = try tensor(checkpoint, pre ++ "embeddings.cls_position_embedding", &.{h});
-        t.pre_w = try tensor(checkpoint, pre ++ "ln_pre.weight", &.{h});
-        t.pre_b = try tensor(checkpoint, pre ++ "ln_pre.bias", &.{h});
-        t.proj_in = try tensor(checkpoint, "model.visual.proj_in.weight", &.{ v.proj_hidden, h * v.merge * v.merge });
-        t.proj_out = try tensor(checkpoint, "model.visual.proj_out.weight", &.{ v.text_hidden, v.proj_hidden });
+        t.patch_w = try tensor(checkpoint, if (mlx) "model.vision_tower.embeddings.patch_embedding.weight" else "model.visual.backbone.embeddings.patch_embedding.weight", &.{ h, image.patch_width });
+        t.pos_table = try tensor(checkpoint, if (mlx) "model.vision_tower.embeddings.position_embedding.weight" else "model.visual.backbone.embeddings.position_embedding", &.{ @as(usize, v.grid) * v.grid, h });
+        t.cls = try tensor(checkpoint, if (mlx) "model.vision_tower.embeddings.class_embedding" else "model.visual.backbone.embeddings.class_embedding", &.{h});
+        t.cls_pos = try tensor(checkpoint, if (mlx) "model.vision_tower.embeddings.cls_position_embedding" else "model.visual.backbone.embeddings.cls_position_embedding", &.{h});
+        t.pre_w = try tensor(checkpoint, if (mlx) "model.vision_tower.pre_layernorm.weight" else "model.visual.backbone.ln_pre.weight", &.{h});
+        t.pre_b = try tensor(checkpoint, if (mlx) "model.vision_tower.pre_layernorm.bias" else "model.visual.backbone.ln_pre.bias", &.{h});
+        t.proj_in = try tensor(checkpoint, if (mlx) "model.vision_tower.merger.linear_1.weight" else "model.visual.proj_in.weight", &.{ v.proj_hidden, h * v.merge * v.merge });
+        t.proj_out = try tensor(checkpoint, if (mlx) "model.vision_tower.merger.linear_2.weight" else "model.visual.proj_out.weight", &.{ v.text_hidden, v.proj_hidden });
         for (t.layers, 0..) |*l, i| {
-            l.ln1_w = try layerTensor(checkpoint, i, "ln_1.weight", &.{h});
-            l.ln1_b = try layerTensor(checkpoint, i, "ln_1.bias", &.{h});
-            l.ln2_w = try layerTensor(checkpoint, i, "ln_2.weight", &.{h});
-            l.ln2_b = try layerTensor(checkpoint, i, "ln_2.bias", &.{h});
-            l.ls1 = try layerTensor(checkpoint, i, "ls_1.gamma", &.{h});
-            l.ls2 = try layerTensor(checkpoint, i, "ls_2.gamma", &.{h});
-            l.w[0] = try layerTensor(checkpoint, i, "self_attn.q_proj.weight", &.{ h, h });
-            l.w[1] = try layerTensor(checkpoint, i, "self_attn.k_proj.weight", &.{ h, h });
-            l.w[2] = try layerTensor(checkpoint, i, "self_attn.v_proj.weight", &.{ h, h });
-            l.w[3] = try layerTensor(checkpoint, i, "self_attn.out_proj.weight", &.{ h, h });
-            l.b[0] = try layerTensor(checkpoint, i, "self_attn.q_proj.bias", &.{h});
-            l.b[1] = try layerTensor(checkpoint, i, "self_attn.k_proj.bias", &.{h});
-            l.b[2] = try layerTensor(checkpoint, i, "self_attn.v_proj.bias", &.{h});
-            l.b[3] = try layerTensor(checkpoint, i, "self_attn.out_proj.bias", &.{h});
-            l.fc1_w = try layerTensor(checkpoint, i, "mlp.c_fc.weight", &.{ ff, h });
-            l.fc1_b = try layerTensor(checkpoint, i, "mlp.c_fc.bias", &.{ff});
-            l.fc2_w = try layerTensor(checkpoint, i, "mlp.c_proj.weight", &.{ h, ff });
-            l.fc2_b = try layerTensor(checkpoint, i, "mlp.c_proj.bias", &.{h});
+            l.ln1_w = try layerTensor(checkpoint, mlx, i, if (mlx) "layernorm_before.weight" else "ln_1.weight", &.{h});
+            l.ln1_b = try layerTensor(checkpoint, mlx, i, if (mlx) "layernorm_before.bias" else "ln_1.bias", &.{h});
+            l.ln2_w = try layerTensor(checkpoint, mlx, i, if (mlx) "layernorm_after.weight" else "ln_2.weight", &.{h});
+            l.ln2_b = try layerTensor(checkpoint, mlx, i, if (mlx) "layernorm_after.bias" else "ln_2.bias", &.{h});
+            l.ls1 = try layerTensor(checkpoint, mlx, i, if (mlx) "lambda_1" else "ls_1.gamma", &.{h});
+            l.ls2 = try layerTensor(checkpoint, mlx, i, if (mlx) "lambda_2" else "ls_2.gamma", &.{h});
+            l.w[0] = try layerTensor(checkpoint, mlx, i, "self_attn.q_proj.weight", &.{ h, h });
+            l.w[1] = try layerTensor(checkpoint, mlx, i, "self_attn.k_proj.weight", &.{ h, h });
+            l.w[2] = try layerTensor(checkpoint, mlx, i, "self_attn.v_proj.weight", &.{ h, h });
+            l.w[3] = try layerTensor(checkpoint, mlx, i, "self_attn.out_proj.weight", &.{ h, h });
+            l.b[0] = try layerTensor(checkpoint, mlx, i, "self_attn.q_proj.bias", &.{h});
+            l.b[1] = try layerTensor(checkpoint, mlx, i, "self_attn.k_proj.bias", &.{h});
+            l.b[2] = try layerTensor(checkpoint, mlx, i, "self_attn.v_proj.bias", &.{h});
+            l.b[3] = try layerTensor(checkpoint, mlx, i, "self_attn.out_proj.bias", &.{h});
+            l.fc1_w = try layerTensor(checkpoint, mlx, i, if (mlx) "mlp.fc1.weight" else "mlp.c_fc.weight", &.{ ff, h });
+            l.fc1_b = try layerTensor(checkpoint, mlx, i, if (mlx) "mlp.fc1.bias" else "mlp.c_fc.bias", &.{ff});
+            l.fc2_w = try layerTensor(checkpoint, mlx, i, if (mlx) "mlp.fc2.weight" else "mlp.c_proj.weight", &.{ h, ff });
+            l.fc2_b = try layerTensor(checkpoint, mlx, i, if (mlx) "mlp.fc2.bias" else "mlp.c_proj.bias", &.{h});
         }
     }
 
@@ -224,13 +225,13 @@ pub const Tower = struct {
         const ff = h * v.mlp_ratio;
         const q: usize = t.qchunk;
         const rows = @min(S, chunk_rows);
-        return .{ P * image.patch_width * 4, P * image.patch_width * 2, P * h * 2, P * 4 * 4, P * 4 * 4, S * hd * 4, S * hd * 4, S * h * 2, S * h * 2, S * h * 2, rows * @max(3 * h, ff) * 4, @as(usize, v.heads) * S * hd * 4, @as(usize, v.heads) * S * hd * 4, @as(usize, v.heads) * S * hd * 4, @as(usize, v.heads) * q * S * 4, @as(usize, v.heads) * q * hd * 4, rows * ff * 2, tokens * v.proj_hidden * 2 };
+        return .{ P * image.patch_width * 4, P * image.patch_width * 2, P * h * 2, P * 4 * 4, P * 4 * 4, S * hd * 4, S * hd * 4, S * h * 2, S * h * 2, S * h * 2, rows * @max(3 * h, ff) * 4, @as(usize, v.heads) * S * hd * 4, @as(usize, v.heads) * S * hd * 4, @as(usize, v.heads) * S * hd * 4, @as(usize, v.heads) * q * S * 2, @as(usize, v.heads) * q * hd * 4, rows * ff * 2, tokens * v.proj_hidden * 2 };
     }
 
     fn allocate(t: *Tower) !void {
         const v = t.cfg;
         const S: usize = @as(usize, t.max_tokens) * v.merge * v.merge + 1;
-        const per_query = @as(usize, v.heads) * S * 4;
+        const per_query = @as(usize, v.heads) * S * 2;
         t.qchunk = @intCast(@min(S, @max(64, score_bytes / per_query / 64 * 64)));
         var made: usize = 0;
         errdefer for (t.scratch[0..made]) |b| b.deinit();
@@ -356,13 +357,12 @@ pub const Tower = struct {
             while (q0 < S) : (q0 += t.qchunk) {
                 const lc = @min(t.qchunk, S - q0);
                 const stride: u32 = S * hd;
-                t.gemm.run(e, .f32_nt, t.ref("q").at(@as(usize, q0) * hd * 4), t.ref("k"), t.ref("s"), .{ .m = lc, .n = S, .k = hd, .lda = hd, .ldb = hd, .ldd = S, .batch = v.heads, .sa = stride, .sb = stride, .sd = lc * S });
+                t.gemm.run(e, .score_nt, t.ref("q").at(@as(usize, q0) * hd * 4), t.ref("k"), t.ref("s"), .{ .m = lc, .n = S, .k = hd, .lda = hd, .ldb = hd, .ldd = S, .batch = v.heads, .sa = stride, .sb = stride, .sd = lc * S, .scale = scale });
                 e.setPipeline(t.pipe(.softmax));
                 e.setBuffer(t.buf("s"), 0, 0);
                 e.setValue(S, 1);
-                e.setValue(scale, 2);
                 e.dispatchGroups(mtl.Size.of(@as(usize, v.heads) * lc, 1, 1), mtl.Size.of(256, 1, 1));
-                t.gemm.run(e, .f32_nn, t.ref("s"), t.ref("v"), t.ref("o"), .{ .m = lc, .n = hd, .k = S, .lda = S, .ldb = hd, .ldd = hd, .batch = v.heads, .sa = lc * S, .sb = stride, .sd = lc * hd });
+                t.gemm.run(e, .prob_nn, t.ref("s"), t.ref("v"), t.ref("o"), .{ .m = lc, .n = hd, .k = S, .lda = S, .ldb = hd, .ldd = hd, .batch = v.heads, .sa = lc * S, .sb = stride, .sd = lc * hd });
                 e.setPipeline(t.pipe(.heads));
                 e.setBuffer(t.buf("o"), 0, 0);
                 e.setBuffer(att.buf, att.off, 1);

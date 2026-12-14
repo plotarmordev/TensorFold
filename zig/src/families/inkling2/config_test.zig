@@ -1,4 +1,4 @@
-//! Config parsing: the real checkpoint's config.json, the tiny-random one, and what parse refuses.
+//! Config parsing: the real checkpoint's config.json, the tiny-random one, the tiny Mini, and what parse refuses.
 const std = @import("std");
 const config = @import("config.zig");
 
@@ -6,6 +6,7 @@ const t = std.testing;
 pub const real = @embedFile("fixtures/config.json");
 pub const tiny = @embedFile("fixtures/tiny_config.json");
 pub const mini = @embedFile("fixtures/mini_config.json");
+pub const tiny_mini = @embedFile("fixtures/tiny_mini_config.json");
 
 fn refused(json: []const u8, from: []const u8, to: []const u8, want: anyerror, says: []const u8) !void {
     if (std.mem.count(u8, json, from) != 1) return error.EditAnchor;
@@ -27,6 +28,7 @@ test "Inkling 2 Small's config.json parses: 48 layers, 8 global, 384 experts, 8 
     try t.expectEqual(config.Heads{ .q = 48, .kv = 8, .dim = 128 }, c.text.local);
     try t.expectEqual(@as(u32, 1024), c.text.window);
     try t.expectEqual(@as(u32, 16), c.text.d_rel);
+    try t.expectEqual(@as(u32, 8192), c.text.log_floor);
     try t.expectEqual(@as(u32, 6), c.text.block);
     try t.expectEqual(@as(u32, 384), c.text.experts);
     try t.expectEqual(@as(u32, 8), c.text.topk);
@@ -92,6 +94,30 @@ test "tiny-random's config.json parses: 12 layers, 96 experts, width 128, no qua
     try t.expectEqualSlices(u32, &.{ 5, 12 }, c.mtp.?.taps[0..c.mtp.?.taps_n]);
     try t.expectEqual(@as(u32, 1024), c.text.extent(0));
     try t.expectEqual(@as(u32, 1024), c.text.extent(5));
+}
+
+test "tiny-inkling2-mini's config.json parses: 18 weight layers, a 6-layer core, 30 visits and no drafter" {
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, tiny_mini, &why);
+    try t.expectEqual(@as(u32, 256), c.text.hidden);
+    try t.expectEqual(@as(u32, 18), c.text.layers);
+    try t.expectEqual(@as(u32, 30), c.text.visitCount());
+    try t.expectEqual(config.Heads{ .q = 4, .kv = 2, .dim = 128 }, c.text.global);
+    try t.expectEqual(config.Heads{ .q = 4, .kv = 2, .dim = 128 }, c.text.local);
+    try t.expectEqual(@as(u32, 8192), c.text.log_floor);
+    try t.expectEqual(@as(u32, 16), c.text.experts);
+    try t.expectEqual(@as(u32, 4), c.text.topk);
+    try t.expectEqual(@as(u32, 256), c.text.expert_inter);
+    try t.expectEqual(@as(u32, 128), c.text.extent(0));
+    try t.expectEqual(@as(u32, 256), c.text.extent(5));
+    const loop = c.text.loop.?;
+    try t.expectEqual(@as(u32, 6), loop.core_start);
+    try t.expectEqual(@as(u32, 12), loop.core_end);
+    try t.expectEqual(@as(u32, 3), loop.passes);
+    try t.expectEqual(@as(u32, 64), loop.gate_rank);
+    try t.expectEqual(@as(u32, 256), c.vision.text_hidden);
+    try t.expectEqual(@as(u32, 2), c.vision.layers);
+    try t.expect(c.mtp == null);
 }
 
 test "a config that is not Inkling 2 is refused by name" {
@@ -166,4 +192,151 @@ test "a scoring function, a layer count, a quantization_config and a root that t
     try t.expectEqualStrings("config.json is not an object", why.text());
     try t.expectError(error.BadConfig, config.parse(t.allocator, "{", &why));
     try t.expectEqualStrings("config.json is not JSON", why.text());
+}
+
+test "kortexa-inkling2-exl3-v1 quantization_config is accepted on Small and refused on Mini or other formats" {
+    const from =
+        \\  "quantization_config": {
+        \\    "quant_method": "modelopt",
+        \\    "quant_algo": "NVFP4"
+        \\  }
+    ;
+    const to =
+        \\  "quantization_config": {
+        \\    "quant_method": "exl3",
+        \\    "format": "kortexa-inkling2-exl3-v1"
+        \\  }
+    ;
+    const edited = try std.mem.replaceOwned(u8, t.allocator, real, from, to);
+    defer t.allocator.free(edited);
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, edited, &why);
+    try t.expectEqual(config.Quant.exl3_kortexa_v1, c.quant);
+    try refused(edited, "kortexa-inkling2-exl3-v1", "unknown-exl3-v2", error.Quant, "kortexa-inkling2-exl3-v1");
+    try refused(mini, from, to, error.Quant, "Inkling 2 Small");
+}
+
+test "inkling2-mini-exl3-v1 and inkling2-mini-exl3-v2 quantization_config parse on Mini and unknown formats are refused" {
+    const from =
+        \\  "quantization_config": {
+        \\    "quant_method": "modelopt",
+        \\    "quant_algo": "NVFP4"
+        \\  }
+    ;
+    for ([_][]const u8{ "inkling2-mini-exl3-v1", "inkling2-mini-exl3-v2" }) |fmt| {
+        const to = try std.fmt.allocPrint(t.allocator, "  \"quantization_config\": {{\n    \"quant_method\": \"exl3\",\n    \"format\": \"{s}\"\n  }}", .{fmt});
+        defer t.allocator.free(to);
+        const edited = try std.mem.replaceOwned(u8, t.allocator, mini, from, to);
+        defer t.allocator.free(edited);
+        var why: config.Why = .{};
+        const c = try config.parse(t.allocator, edited, &why);
+        try t.expectEqual(config.Quant.exl3_mini_v1, c.quant);
+    }
+    const bad =
+        \\  "quantization_config": {
+        \\    "quant_method": "exl3",
+        \\    "format": "inkling2-mini-exl3-v9"
+        \\  }
+    ;
+    try refused(mini, from, bad, error.Quant, "inkling2-mini-exl3-v1 or inkling2-mini-exl3-v2");
+}
+
+test "Inkling 2 Small MXFP8 fp8/ue8m0 quantization_config is accepted and non-ue8m0 fp8 is refused" {
+    const mxfp8 = try std.mem.replaceOwned(
+        u8,
+        t.allocator,
+        tiny,
+        "\"model_type\": \"inkling2\",",
+        "\"model_type\": \"inkling2\",\n  \"quantization_config\": {\"quant_method\": \"fp8\", \"scale_fmt\": \"ue8m0\"},",
+    );
+    defer t.allocator.free(mxfp8);
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, mxfp8, &why);
+    try t.expectEqual(config.Quant.modelopt_nvfp4, c.quant);
+    try refused(
+        tiny,
+        "\"model_type\": \"inkling2\",",
+        "\"model_type\": \"inkling2\",\n  \"quantization_config\": {\"quant_method\": \"fp8\", \"scale_fmt\": \"e4m3\"},",
+        error.Quant,
+        "ModelOpt NVFP4 or MXFP8",
+    );
+}
+
+test "MLX 4-bit affine g64 config is accepted on Mini and invalid methods or unrelated objects are refused" {
+    const from =
+        \\  "quantization_config": {
+        \\    "quant_method": "modelopt",
+        \\    "quant_algo": "NVFP4"
+        \\  }
+    ;
+    const both =
+        \\  "quantization": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine"
+        \\  },
+        \\  "quantization_config": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine"
+        \\  }
+    ;
+    const q_only =
+        \\  "quantization": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine"
+        \\  }
+    ;
+    const qc_only =
+        \\  "quantization_config": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine"
+        \\  }
+    ;
+    for ([_][]const u8{ both, q_only, qc_only }) |rep| {
+        const edited = try std.mem.replaceOwned(u8, t.allocator, mini, from, rep);
+        defer t.allocator.free(edited);
+        var why: config.Why = .{};
+        const c = try config.parse(t.allocator, edited, &why);
+        try t.expectEqual(config.Quant.mlx_affine4, c.quant);
+    }
+    const base = try std.mem.replaceOwned(u8, t.allocator, mini, from, q_only);
+    defer t.allocator.free(base);
+    try refused(base, "\"bits\": 4", "\"bits\": 8", error.Quant, "bits must be 4");
+    try refused(base, "\"bits\": 4", "\"bits\": 3", error.Quant, "bits must be 4");
+    try refused(base, "\"group_size\": 64", "\"group_size\": 32", error.Quant, "group_size must be 64");
+    try refused(base, "\"group_size\": 64", "\"group_size\": 128", error.Quant, "group_size must be 64");
+    try refused(base, "\"mode\": \"affine\"", "\"mode\": \"nf4\"", error.Quant, "mode must be \"affine\"");
+    try refused(base, "\"mode\": \"affine\"", "\"kind\": \"affine\"", error.Quant, "mode must be \"affine\"");
+    try refused(mini, from, "\"quantization\": 4", error.Quant, "quantization is not an object");
+    try refused(real, from, q_only, error.Quant, "Inkling 2 Mini only");
+    const awq =
+        \\  "quantization_config": {
+        \\    "quant_method": "awq",
+        \\    "bits": 4,
+        \\    "group_size": 64
+        \\  }
+    ;
+    try refused(mini, from, awq, error.Quant, "ModelOpt NVFP4");
+    const unrelated =
+        \\  "quantization_config": {
+        \\    "foo": 1
+        \\  }
+    ;
+    try refused(mini, from, unrelated, error.Quant, "missing quant_method or MLX affine fields");
+    const conflict =
+        \\  "quantization": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine"
+        \\  },
+        \\  "quantization_config": {
+        \\    "group_size": 32,
+        \\    "bits": 4,
+        \\    "mode": "affine"
+        \\  }
+    ;
+    try refused(mini, from, conflict, error.Quant, "group_size must be 64");
 }

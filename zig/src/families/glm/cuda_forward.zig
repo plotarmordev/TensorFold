@@ -1,4 +1,4 @@
-//! GLM-5.3-Flash's TP forward on CUDA (the Python family's forward.compute and commit), partials over NCCL or copied.
+//! GLM-5.3's TP forward on CUDA (the Python family's forward.compute and commit), partials over NCCL or copied.
 
 const std = @import("std");
 const cuda = @import("cuda");
@@ -21,6 +21,7 @@ const q4 = @import("cuda_q4.zig");
 const taps_mod = @import("cuda_taps.zig");
 const state = @import("cuda_state.zig");
 const mm_mod = @import("cuda_mm.zig");
+const trace = @import("cuda_prefill_trace.zig");
 const prof_mod = @import("cuda_prof.zig");
 const images_mod = @import("cuda_images.zig");
 const exl3 = @import("cuda_exl3.zig");
@@ -28,7 +29,6 @@ const shared = @import("cuda_shared.zig");
 const index_mod = @import("cuda_index.zig");
 const l2pf_mod = @import("cuda_l2pf.zig");
 const pieces_mod = @import("cuda_forward_pieces.zig");
-
 pub const prefill_rows = state.prefill_rows;
 pub const solo_rows = state.solo_rows;
 pub const window_rows = state.window_rows;
@@ -43,9 +43,11 @@ pub const Modules = struct {
     lane: cuda.qmmf.Lane, // the NVFP4 linears' decode rows (qlinear)
     prompt: cuda.nvfp4.Prompt, // and their prompt rows
     experts: experts.Kernels,
+    mul1: ?@import("cuda_mul1.zig").Runtime = null,
     exl3: exl3.Kernels, // an EXL3 checkpoint's routed experts
     mm: mm_mod.Kernels, // glm_mm: the bf16 linears on tiled weights
     index: ?index_mod.Kernels, // TF_GLM_INDEX_CUDA: a prompt chunk's indexer scores and pools (glm_index)
+    priced_windows: bool = false, // TF_GLM_PRICED_WINDOWS: DFlash2 publishes target prices and raw block chances
     dsel: bool, // TF_GLM_DSEL (default on): a decode window's DSA select on many CTAs (cuda_sparse.decodeSelect)
     dscore: ?index_mod.Kernels, // TF_GLM_DSCORES (default on): a decode window's index scores on glm_index_scores
     moe_direct: bool, // TF_GLM_MOE_DIRECT (default off): a decode window's EXL3 MoE without row copies (cuda_moe.direct)
@@ -57,9 +59,13 @@ pub const Modules = struct {
     quant: quant.Kernels,
     q4: q4.Kernels,
     mla: ?cuda.mla.Mla, // `roped` (Config.rope: full GLM-5.3's 576-wide latent rows): the roped MLA image
+    tfq3: ?cuda.tfq3.Kernels = null,
+    tfq3_prompt: ?cuda.tfq3.Prompt.Kernels = null,
+    tfq5: ?cuda.tfq5.Kernels = null,
+    tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
 
     /// `block32`: a csf0_v1 checkpoint's block 32 experts' image too, for its codes' values (experts.wantsBlock32).
-    pub fn load(d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values, roped: bool) !Modules {
+    pub fn load(d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values, roped: bool, with_tfq3: bool) !Modules {
         try cuda_pdl.bind(ctx);
         const k = cuda.kernels;
         var m: Modules = undefined;
@@ -89,6 +95,25 @@ pub const Modules = struct {
         m.mm = try mm_mod.Kernels.load(m.mods[7]);
         m.mla = if (roped) try cuda.mla.Mla.load(d) else null;
         errdefer if (m.mla) |*x| x.unload();
+        m.mul1 = null;
+        m.tfq3 = null;
+        m.tfq3_prompt = null;
+        m.tfq5 = null;
+        m.tfq5_prefill = if ((try ctx.capability()) >= 89) .fp8 else .fp16;
+        errdefer if (m.tfq3) |*x| x.unload();
+        errdefer if (m.tfq5) |*x| x.unload();
+        if (with_tfq3) {
+            var tk = try cuda.tfq3.Kernels.load(d);
+            errdefer tk.unload();
+            try tk.reserve(512 * 16384, 64 * 34816 * 8, prefill_rows * 8 * 2048);
+            m.tfq3_prompt = try cuda.tfq3.Prompt.Kernels.resolve(tk.mod_moe);
+            m.tfq3 = tk;
+            var tk5 = try cuda.tfq5.Kernels.load(d);
+            errdefer tk5.unload();
+            try tk5.reserve(512 * 16384, 8 * 154880 * 8);
+            try tk5.reserveMoe(64 * 8 * 2048);
+            m.tfq5 = tk5;
+        }
         m.index = null;
         errdefer if (m.index) |*x| x.unload();
         const mode = index_mod.Mode.read() catch return error.BadIndexSetting;
@@ -96,6 +121,7 @@ pub const Modules = struct {
             std.log.warn("glm: the indexer kernels are not used ({t}); prompt chunks use tf_glm_scores, as with TF_GLM_INDEX_CUDA=0", .{err});
             break :blk null;
         };
+        m.priced_windows = try @import("cuda_lane_costs.zig").pricedWindows();
         m.dsel = try @import("sys").environment.read(bool, "TF_GLM_DSEL", true);
         if (!m.dsel) std.log.warn("TF_GLM_DSEL=0: a decode window's DSA select keeps one 1,024-thread CTA a row", .{});
         m.dscore = null;
@@ -112,20 +138,20 @@ pub const Modules = struct {
         m.packs = null; // `m` starts undefined: the field default does not apply
         return m;
     }
-
     /// What weights.load runs: the dense packing, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
-    pub fn tools(m: *const Modules) weights.Tools {
-        return .{ .pack_dense = m.pack_dense, .lane = &m.lane, .quant = &m.quant, .q4 = &m.q4 };
+    pub fn tools(m: *Modules) weights.Tools {
+        return .{ .pack_dense = m.pack_dense, .lane = &m.lane, .quant = &m.quant, .q4 = &m.q4, .mul1 = if (m.mul1) |*r| r else null };
     }
-
     pub fn ops(m: *const Modules) cuda.Module {
         return m.mods[1];
     }
-
     pub fn deinit(m: *Modules) void {
         if (m.index) |*x| x.unload();
         if (m.dscore) |*x| x.unload();
         if (m.mla) |*x| x.unload();
+        if (m.tfq5) |*x| x.unload();
+        if (m.tfq3) |*x| x.unload();
+        if (m.mul1) |*r| r.deinit();
         m.exl3.unload();
         for (&m.mods) |*x| x.unload();
         m.lane.unload();
@@ -134,19 +160,16 @@ pub const Modules = struct {
         m.* = undefined;
     }
 };
-
 pub const row_step = pieces_mod.row_step;
 pub const max_pieces = pieces_mod.max_pieces;
 pub const ranges = pieces_mod.ranges;
 pub const Pieces = pieces_mod.Pieces;
-
 /// How the ranks' partials meet: every rank in-process copying into the others' slots, or one rank over NCCL.
 pub const Exchange = union(enum) {
     local,
     // collective: the boundary's gathers through it (the group's RoCE route once installed); side streams stay raw
-    nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?@import("tp").Collective = null },
+    nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?@import("tp").Collective = null, gather_post: ?*@import("cuda").roce.Gather = null },
 };
-
 /// One rank of the forward: its weights, its sequence's caches, the window's buffers.
 pub const Rank = struct {
     w: *const weights.Weights,
@@ -155,13 +178,13 @@ pub const Rank = struct {
     /// A shared window (Buffers.initShared): each stream's rows in row order; empty: every row on `st`.
     segs: []const Seg = &.{},
 };
-
 /// The engine's image rows and the sequence the forward runs on (they splice into that sequence's rows only).
 pub const ImageRows = struct { v: *images_mod.Images, slot: u32 };
-
 /// One stream's rows of a shared window: rows row0..row0 + rows, on sequence `st` from its position.
-pub const Seg = struct { st: *State, row0: usize, rows: usize };
-
+pub const Seg = struct { st: *State, row0: usize, rows: usize, propose: bool = true, image_slot: u32 = 0 };
+pub fn checkTokenIds(ids: []const i32, vocab: u32) error{BadTokenId}!void {
+    for (ids) |id| if (id < 0 or @as(u32, @intCast(id)) >= vocab) return error.BadTokenId;
+}
 pub const Forward = struct {
     d: *const cuda.Driver,
     m: *const Modules,
@@ -172,37 +195,36 @@ pub const Forward = struct {
     pieces: ?*const Pieces = null, // a prompt chunk's exchanges in row pieces on a second stream (null: whole)
     split: bool = true, // TF_GLM_PREFILL_REDUCE=split (the default with send/recv): each rank glues its own rows
     ring: bool = false, // TF_GLM_PREFILL_REDUCE=ring: split, its exchanges passed along the ring (cuda_relay)
+    bi: bool = false, // TF_GLM_PREFILL_REDUCE=bi: split, the partials relayed along both ring directions (the fold is ring's)
     images: ?ImageRows = null, // a prompt pass's image rows over their placeholders' embeddings (its sequence only)
     prof: ?*prof_mod.Prof = null, // TF_GLM_PROF=1: events between the sections
     pair_experts: bool = false, // TF_GLM_PAIR_EXPERTS=1: paired NVFP4 MoE layers route both chunks together
     taps: ?taps_mod.Taps = null, // DFlash2 (--drafter): the tapped layers' rows, after each such layer
     index_split: bool = false, // TF_GLM_INDEX_SPLIT: this prompt chunk's indexer rows split across the ranks (rank 0's choice)
+    shared_side: ?*@import("cuda_shared_side.zig").Side = null,
     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
-
+    index_share: bool = false, // TF_GLM_INDEX_SHARE: a shared window's runs over one kept prefix score it once (cuda_index_share)
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
         return if (f.ranks.len == 1 and !f.ranks[0].b.prefill) f.l2pf else null;
     }
-
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null };
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .mul1 = if (f.m.mul1) |*r| r else null };
     }
-
     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.
     pub fn resolve(f: *const Forward, rows: usize) !void {
         return @import("cuda_boundary.zig").resolve(f, rows);
     }
-
-    fn slot(r: Rank, rows: usize) u64 {
+    pub fn slot(r: Rank, rows: usize) u64 {
         return r.b.gathered + r.w.share.rank * rows * r.w.config.hidden * 4;
     }
-
-    /// forward._pre: hc_pre of every row at a site into b.normed, xs, post and comb.
+    /// forward._pre: hc_pre of every row at a site into b.normed, xs, post and comb; full GLM-5.3: the site's rmsnorm.
     pub fn pre(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
         const b = r.b;
+        if (c.dsa) return glue.rmsnormBy(f.set(), f.stream, b.x, c.hidden, norm, b.normed, c.hidden, b.xs, c.eps, rows, c.hidden);
         try glue.hcPre(f.set(), f.stream, b.x, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
     }
 
@@ -210,6 +232,7 @@ pub const Forward = struct {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
+        if (c.dsa) return glue.residualAdd(f.set(), f.stream, r.b.x, r.b.x, r.b.gathered, rows, c.hidden, r.w.share.world);
         try glue.hcPost(f.set(), f.stream, r.b.x, r.b.x, r.b.gathered, r.b.post, r.b.comb, rows, c.hidden, c.hc, r.w.share.world);
     }
 
@@ -237,7 +260,7 @@ pub const Forward = struct {
                 if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
             },
             .mla => |a| {
-                try dsa_block.body(.{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r) }, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows);
+                try dsa_block.body(.{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r) }, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows);
                 if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
             },
         }
@@ -250,6 +273,10 @@ pub const Forward = struct {
             .local => null,
             .nccl => |x| .{ .lib = x.lib, .comm = x.comm, .rank = r.w.share.rank, .world = r.w.share.world },
         };
+    }
+    /// This rank's DSA output-column transport, absent on an unsupported local exchange.
+    pub fn dsaColumns(f: *const Forward, r: Rank) ?dsa_block.Columns {
+        return dsa_block.columnsFor(f.exchange, r.w.share.rank, r.w.share.world);
     }
 
     /// forward._ffn: the dense MLP or MoE block on b.normed into this rank's slot.
@@ -264,6 +291,8 @@ pub const Forward = struct {
                 if (out) |o| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o);
             },
             .moe => |m| {
+                if (!b.prefill and out != null) if (f.shared_side) |side|
+                    return side.run(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, out.?);
                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
                 if (out) |o| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
             },
@@ -275,7 +304,7 @@ pub const Forward = struct {
     }
 
     pub fn moeKernels(f: *const Forward) moe.Kernels {
-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof, .direct = f.m.moe_direct };
+        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq3_prompt = f.m.tfq3_prompt, .tfq5 = if (f.m.tfq5) |*x| x else null, .put_slot = f.m.put_slot, .prof = f.prof, .direct = f.m.moe_direct };
     }
 
     pub const Site = enum { mixer, ffn };
@@ -299,23 +328,15 @@ pub const Forward = struct {
     }
 
     /// Piece [lo, hi)'s room in a rank's gathered buffer (pieces never share bytes): [world][hi - lo][dims] fp32.
-    pub fn room(r: Rank, lo: usize) u64 {
-        return r.b.gathered + r.w.share.world * lo * r.w.config.hidden * 4;
-    }
+    pub const room = pieces_mod.room;
 
     /// reduce.shares: [lo, hi) of the rows of a piece of `n` each rank owns: about equal, the first n % world one more.
-    pub fn share(n: usize, world: usize, rank: usize) [2]usize {
-        return cuda.rank_scatter.share(n, world, rank);
-    }
+    pub const share = cuda.rank_scatter.share;
 
     /// Whether piece [lo, lo + n) splits (TF_GLM_PREFILL_REDUCE=split): at least one row for every rank.
-    pub fn splits(f: *const Forward, n: usize) bool {
-        return f.split and n >= f.ranks[0].w.share.world;
-    }
+    pub const splits = pieces_mod.splits;
 
-    pub fn copy(f: *const Forward, stream: cuda.Stream, dst: u64, src: u64, bytes: usize) !void {
-        try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, stream.handle), "cuMemcpyDtoDAsync");
-    }
+    pub const copy = pieces_mod.copy;
 
     const exchangePieces = @import("cuda_forward_pieces.zig").exchangePieces;
 
@@ -326,6 +347,10 @@ pub const Forward = struct {
         const S: usize = c.hc;
         const D: usize = c.hidden;
         const x = b.x + lo * S * D * 2;
+        if (c.dsa) { // one stream (S 1): a plain residual
+            if (own != 0) return glue.residualAddOwn(f.set(), f.stream, x, x, g, hi - lo, D, r.w.share.world, own, r.w.share.rank);
+            return glue.residualAdd(f.set(), f.stream, x, x, g, hi - lo, D, r.w.share.world);
+        }
         if (own != 0) return glue.hcPostOwn(f.set(), f.stream, x, x, g, b.post + lo * S * 4, b.comb + lo * S * S * 4, hi - lo, D, S, r.w.share.world, own, r.w.share.rank);
         return glue.hcPost(f.set(), f.stream, x, x, g, b.post + lo * S * 4, b.comb + lo * S * S * 4, hi - lo, D, S, r.w.share.world);
     }
@@ -336,6 +361,7 @@ pub const Forward = struct {
         const b = r.b;
         const S: usize = c.hc;
         const D: usize = c.hidden;
+        if (c.dsa) return glue.rmsnormBy(f.set(), f.stream, b.x + lo * D * 2, D, norm, b.normed + lo * D * 2, D, b.xs + lo * (D / 64) * 4, c.eps, hi - lo, D);
         try glue.hcPre(f.set(), f.stream, b.x + lo * S * D * 2, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S);
     }
 
@@ -354,6 +380,8 @@ pub const Forward = struct {
     const gluePieces = @import("cuda_forward_pieces.zig").gluePieces;
     const tapPieces = @import("cuda_forward_pieces.zig").tapPieces;
     const shareTaps = @import("cuda_forward_pieces.zig").shareTaps;
+    const shareTapsAsync = @import("cuda_forward_pieces.zig").shareTapsAsync;
+    const waitTapsAsync = @import("cuda_forward_pieces.zig").waitTapsAsync;
 
     /// forward.pieced_layers: a prompt chunk's layers with exchanges in row pieces; same kernels and bits as unpieced.
     fn pieced(f: *const Forward, p: *const Pieces, R: usize, cut: []const [2]usize) !void {
@@ -376,7 +404,6 @@ pub const Forward = struct {
                 .mla => di += 1,
             }
         }
-        if (f.taps) |t| try f.shareTaps(t, cut);
     }
 
     pub const pairBody = @import("cuda_forward_pair.zig").pairBody;
@@ -388,16 +415,14 @@ pub const Forward = struct {
 
     /// The same pass with `lm_head` only when its logits are read; final norms always cover every row.
     pub fn runMode(f: *const Forward, ids: []const i32, head: bool) !void {
-        const R = ids.len;
-        for (f.ranks) |r| {
-            if (R == 0 or R > r.b.rows) return error.BadWindow;
-            if (r.segs.len == 0) {
-                try r.st.ready(f.stream, R);
-                r.st.pending = R;
-                r.st.prompt = r.b.prefill;
-            } else try shared.begin(r, R, f.stream);
-            try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
-        }
+        try f.stage(ids);
+        try f.kernels(ids.len, head);
+    }
+
+    pub const stage = @import("cuda_forward_stage.zig").stage;
+
+    /// run's launches over `R` staged rows, from the embedding to the head (a window's graph body: cuda_window_graph).
+    pub fn kernels(f: *const Forward, R: usize, head: bool) !void {
         const c = &f.ranks[0].w.config;
         const embed_stamp = prof_mod.span(f.prof, f.stream, .embed);
         for (f.ranks) |r| try glue.embedB16(f.set(), f.stream, r.b.ids, r.w.embed, r.b.x, R, c.hidden, c.hc);
@@ -407,8 +432,18 @@ pub const Forward = struct {
         var cut: [max_pieces][2]usize = undefined;
         const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill) ranges(R, p.count, &cut) else 0) else 0;
         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
-        if (pieces > 1 or (pieces == 1 and f.splits(R))) try f.pieced(f.pieces.?, R, cut[0..pieces]) else try f.whole(R);
-        try f.finish(R, head);
+        var taps_finished = false;
+        if (pieces > 1 or (pieces == 1 and f.splits(R))) {
+            try f.pieced(f.pieces.?, R, cut[0..pieces]);
+            if (f.taps) |t| {
+                const p = f.pieces.?;
+                if (p.tap_overlap != null) {
+                    try pieces_mod.finishTapsAsync(f, p, t, cut[0..pieces], R, head, pieces_mod.Finish);
+                    taps_finished = true;
+                } else try f.shareTaps(f.stream, t, cut[0..pieces]);
+            }
+        } else try f.whole(R);
+        if (!taps_finished) try f.finish(R, head);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
 
@@ -427,19 +462,19 @@ pub const Forward = struct {
             }
             if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].mixer == .kda) .kda else .mla);
             if (pf) |p| try p.fork(f.stream, j, .f);
-            try f.resolve(R);
+            const fused_a = try @import("cuda_boundary.zig").resolvePost(f, R);
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
-                try f.post(r, R);
+                if (!fused_a) try f.post(r, R);
                 try f.pre(r, l.ffn_hc, l.post_norm, R);
                 try f.ffn(r, l, R, slot(r, R));
             }
             if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].ffn == .dense) .dense else .shared); // MoE: its fill
             if (pf) |p| try p.fork(f.stream, j, .n);
-            try f.resolve(R);
-            for (f.ranks) |r| try f.post(r, R);
+            const fused_b = try @import("cuda_boundary.zig").resolvePost(f, R);
+            if (!fused_b) for (f.ranks) |r| try f.post(r, R);
             if (f.taps) |t| try t.at(f.stream, j, f.ranks[0].b.x, 0, R);
             if (f.prof) |p| p.mark(f.stream, .gather_b);
             switch (f.ranks[0].w.layers[j].mixer) {
@@ -450,7 +485,6 @@ pub const Forward = struct {
         for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
         if (pf) |p| try p.join(f.stream);
     }
-
     /// The final norm and this rank's rows of the head (a prompt buffer's last row only).
     pub fn finish(f: *const Forward, R: usize, head: bool) !void {
         prof_mod.context(f.prof, null, null, .chunk);
@@ -470,38 +504,56 @@ pub const Forward = struct {
             try projection.matmul(f.set(), f.stream, r.w.head, b.fnormed + first * c.hidden * 2, c.hidden, b.logits, b.kda.mm_part, head_rows, r.w.share.vocab.len(), c.hidden, false);
         }
     }
-
-    /// mtp.mtp_forward: caches from mtp_len, drafts in b.logits; a prompt chunk past its caches runs its last row.
+    /// mtp.mtp_forward: caches from mtp_len, drafts in b.logits; `r.segs` runs one pass across several streams.
     pub fn mtp(f: *const Forward, ids: []const i32, hidden: []const u64) !void {
         return f.mtpMode(ids, hidden, true);
     }
-
     pub fn mtpMode(f: *const Forward, ids: []const i32, hidden: []const u64, propose: bool) !void {
+        if (f.ranks.len > 0 and f.ranks[0].segs.len > 0 and !f.ranks[0].b.prefill) return @import("cuda_mtp_shared.zig").mtpMode(f, ids, hidden, propose);
+        return f.mtpInput(ids, hidden, propose, null);
+    }
+    /// One already prepared device ID, followed by exactly the same MTP body as a host-fed draft.
+    pub fn mtpDevice(f: *const Forward, id: u64, hidden: []const u64) !void {
+        return f.mtpInput(&.{0}, hidden, true, id);
+    }
+    fn mtpInput(f: *const Forward, ids: []const i32, hidden: []const u64, propose: bool, device_id: ?u64) !void {
         const n = ids.len;
+        const context = trace.mtpContext(n);
+        defer context.end();
+        const layer_stamp = trace.span(f.stream, .mtp_layer);
+        defer layer_stamp.end();
+        try checkTokenIds(ids, f.ranks[0].w.config.vocab);
         const c = &f.ranks[0].w.config;
         const D: usize = c.hidden;
         // every rank shares this buffer and this row count, so every rank takes the same path and the gathers match
         const last_row = propose and f.ranks[0].b.prefill and n > 1;
         const tail = if (last_row) (n - 1) * D * 2 else 0; // b.mx's last row, or its front
         const rows: usize = if (last_row) 1 else n; // the pass past the caches works on that row alone
-        for (f.ranks, hidden) |r, h| {
+        for (f.ranks, 0..) |r, i| {
+            const h = hidden[if (hidden.len == 1) 0 else i]; // one row set for every in-process share: the same bits
             if (r.w.mtp == null) return error.NoMtpHead;
             if (n == 0 or n > r.b.rows) return error.BadWindow;
             try r.st.readyMtp(f.stream, n);
-            try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
+            if (device_id) |src| {
+                if (src != r.b.ids) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.ids, src, 4, f.stream.handle), "cuMemcpyDtoDAsync");
+            } else try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
             if (h != r.b.hin) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.hin, h, n * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
             const m = r.w.mtp.?;
             const b = r.b;
+            const embed_stamp = trace.span(f.stream, .embed);
             try glue.embedB16(f.set(), f.stream, b.ids, r.w.embed, b.me, n, D, 1);
             // the head reads each row's next token: an image's rows one place on
             if (f.images) |im| try im.v.splice(f.stream, im.slot, r.st.mtp_len + 1, r.st.mtp_len + 1 + n, b.me, 1);
             if (r.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me, 0, D * 2, f.stream.handle), "cuMemsetD8Async"); // position 0's embedding is zeroed
+            embed_stamp.end();
             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
+            const projection_stamp = trace.span(f.stream, .mtp_projection);
             try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
+            projection_stamp.end();
             try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
             const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
-            const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops() };
+            const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .columns = f.dsaColumns(r) };
             if (!propose) {
                 try dsa_block.commit(k, f.stream, m.layer.mixer.mla, r.st.mtp_caches, b.dsa, b.normed, D, n, r.st.mtp_pos_dev, r.st.mtp_len);
             } else if (last_row) { // all n rows' caches, one row's attention, its partial in the slot's row 0
@@ -525,37 +577,9 @@ pub const Forward = struct {
             const b = r.b;
             try glue.residualAdd(f.set(), f.stream, b.mx + tail, b.mx + tail, b.gathered, rows, D, r.w.share.world);
             try glue.rmsnorm(f.set(), f.stream, b.mx + (n - 1) * D * 2, D, m.norm, b.fnormed, D, b.fxs, c.eps, 1, D);
-            if (!b.prefill) try q4.matmul(&f.m.q4, f.stream, b.fnormed, D, b.fxs, m.draft, b.logits, 1);
+            if (!b.prefill) try m.draft.project(f.set(), &f.m.q4, if (f.m.tfq3) |*x| x else null, f.stream, b.fnormed, b.fxs, b.logits, 1);
         }
     }
-
     /// forward.commit: keep the first `keep` rows; window KDA layers take new states (replayed if fewer), conv shifted.
-    pub fn commit(f: *const Forward, keep: usize) !void {
-        for (f.ranks) |r| {
-            const st = r.st;
-            if (keep == 0 or keep > st.pending or (st.prompt and keep != st.pending)) return error.BadCommit;
-            if (!st.prompt and st.kda_layers > 0) {
-                const cur = st.cur[0];
-                for (st.cur) |x| if (x != cur) return error.KdaLayersOutOfStep;
-                if (keep < st.pending) {
-                    const h = st.heads;
-                    try kda.replayLayers(&f.m.kda, f.stream, .{
-                        .state_in = st.recAt(cur, 0),
-                        .state_stride = st.rec_layer / 4,
-                        .k = st.save_k,
-                        .v = st.save_v,
-                        .g = st.save_g,
-                        .b = st.save_b,
-                        .kv_stride = window_rows * h * kda.dk,
-                        .b_stride = window_rows * h,
-                        .state_out = st.recAt(1 - cur, 0),
-                    }, keep, h, st.kda_layers);
-                }
-                for (st.cur) |*x| x.* = 1 - x.*;
-                if (st.kda_layers > 0) try glue.convShift(f.set(), f.stream, st.conv, st.proj, keep, st.proj_layer, st.proj_row, st.kda_layers, st.conv_c);
-            }
-            st.pending = 0;
-            try st.setPos(f.stream, st.pos + keep);
-        }
-    }
+    pub const commit = @import("cuda_forward_commit.zig").commit;
 };

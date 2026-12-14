@@ -68,6 +68,7 @@ test "selected live shape reaches real tiled projections and DeltaNet scan dispa
     e.affine.pdl = false;
     e.affine.wide_verify = false;
     e.affine.split = null;
+    e.affine.volta = null;
     e.tables = .{ .d = &d, .ptr = 0x1000, .len = q.round.bytes };
     e.g.v_heads = 4;
     e.geo = .{ .hid = 512, .nk = 2, .nv = 4, .qh = 4, .kvh = 1, .nl = 1 };
@@ -81,7 +82,7 @@ test "selected live shape reaches real tiled projections and DeltaNet scan dispa
     Trace.projections = 0;
     const shape = Shape.init(17, 1, true, false, 1);
     try e.projSums(proj, 0x10000, 0x20000, 0x30000, shape.total, false, 0);
-    try e.deltaScan(true, shape.slots, shape.nseg, 0);
+    try e.deltaScan(true, shape.slots, shape.nseg, shape.total, 0);
     try std.testing.expectEqual(@as(usize, 2), Trace.projections);
     try std.testing.expectEqual(@as(u64, 0x30000), Trace.outputs[0]);
     try std.testing.expectEqual(@as(u64, 0x30000 + 16 * 4096 * 2), Trace.outputs[1]);
@@ -221,6 +222,8 @@ test "deferred calibration: a late failure frees temporary storage and publishes
 
 test "served scratch: one drafter frame does not allocate 128 streams of logits and attention" {
     var d: q.draft.Draft = undefined;
+    d.attn_kv = null;
+    d.gather_vec = null;
     var target: q.engine.Engine = undefined;
     target.g.hidden = 5120;
     target.g.layers = 64;

@@ -3,20 +3,21 @@ const std = @import("std");
 const mtl = @import("metal");
 const hp = @import("h3_prompt");
 const tokenizer = @import("tokenizer");
-const fixture = @import("checkpoint_fixture");
+const fixture = @import("core").checkpoint_fixture;
 const bf16_round = @import("bf16_round");
 const torch_noise = @import("moss_noise");
 const check = @import("h3_image_prompt_check.zig");
 const files = @import("h3_image_files.zig");
 const edit = @import("h3_image_prompt_edit.zig");
+const edit_options = @import("h3_edit_options");
 
 const rules = hp.rules;
 const ref = hp.reference;
-const prompt_cache = hp.cache;
 const weights = hp.weights; // its fixture test runs here
+
 const usage =
     \\usage: tf-h3-image-prompt TEXT_ENCODER_DIR MODEL_DIR prompt.txt out.safetensors [WIDTHxHEIGHT [SEED [MIN_AREA]]]
-    \\                          [--reference vision.safetensors [--anchors ENCODER_PREFIX]]...
+    \\                          [--reference vision.safetensors [--anchors ENCODER_PREFIX]]
     \\       tf-h3-image-prompt selftest [WORK_DIR]
     \\  TEXT_ENCODER_DIR  MiniMax-H3's text_encoder/ (Qwen3-VL): config.json, its index and shards
     \\  MODEL_DIR         the MiniMax-H3-Image folder: model_index.json, tokenizer/, transformer/
@@ -31,7 +32,7 @@ const usage =
     \\  --anchors           with WIDTHxHEIGHT, one per reference: tf-h3-image-encoder's OUT_PREFIX (.grid.json and
     \\                      .anchors.f32, drawn with the same SEED and canvas), written as references and anchors
     \\  selftest          the GPU kernels on a tiny synthetic checkpoint against a float64 host reference, gated;
-    \\                    WORK_DIR (default under TMPDIR) holds a new folder with the checkpoint while it runs
+    \\                    WORK_DIR (default under TMPDIR) holds the checkpoint while it runs
     \\Exit 0: done or every gate passed; 1: a gate failed.
     \\
 ;
@@ -44,7 +45,7 @@ pub fn main(init: std.process.Init) !u8 {
         const dir = if (args.len == 3) args[2] else try std.fs.path.join(a, &.{ tmp, "tf-h3-image-prompt-selftest" });
         return selftest(init, a, dir);
     }
-    const rest, const options = edit.take(a, args) catch {
+    const rest, const options = edit_options.take(a, args) catch {
         std.debug.print("{s}", .{usage});
         return 2;
     };
@@ -64,14 +65,18 @@ pub fn main(init: std.process.Init) !u8 {
     var prompt: []const u8 = try std.Io.Dir.cwd().readFileAlloc(init.io, rest[3], a, .limited(16 << 20));
     if (std.mem.endsWith(u8, prompt, "\n")) prompt = prompt[0 .. prompt.len - 1];
     if (std.mem.endsWith(u8, prompt, "\r")) prompt = prompt[0 .. prompt.len - 1];
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = rest[4], .data = try encoder.case(init, a, prompt, request, options) });
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = rest[4], .data = try encoder.caseOptions(init.io, a, prompt, request, options) });
     std.debug.print("wrote {s}: text [{d}, {d}] bf16, text_tags and ids\n", .{ rest[4], encoder.text, encoder.front.hidden });
     return 0;
 }
 
-/// The request and its WIDTHxHEIGHT parser, moved to the host: the resident server reads them here.
-pub const Request = hp.case.Request;
-pub const size = hp.case.size;
+/// A text-to-image request: the size asked for, the seed and the smallest area drawn.
+pub const Request = struct { size: hp.picture.Size, seed: u64, min_area: u64 };
+
+pub fn size(text: []const u8) !hp.picture.Size {
+    const x = std.mem.indexOfScalar(u8, text, 'x') orelse return error.BadSize;
+    return .{ .width = try std.fmt.parseInt(usize, text[0..x], 10), .height = try std.fmt.parseInt(usize, text[x + 1 ..], 10) };
+}
 
 fn read(io: std.Io, a: std.mem.Allocator, parts: []const []const u8) ![]u8 {
     const path = try std.fs.path.join(a, parts);
@@ -87,14 +92,12 @@ pub const Encoder = struct {
     front: rules.Refiner,
     tok: tokenizer.Tokenizer,
     device: mtl.Device,
+    gpa: std.mem.Allocator,
     text_w: hp.weights.Text,
     front_w: hp.weights.Refiner,
     runner: hp.Runner,
     /// The last case's token count.
     text: usize = 0,
-    /// Kept prompt states across `case` calls: a prompt's exact bytes to its ids, tags and text rows,
-    /// reference-free only (`tf-h3-image-server`, `H3_PROMPT_CACHE` MiB, 256; 0 keeps nothing).
-    cache: prompt_cache.Cache,
 
     pub fn load(init: std.process.Init, a: std.mem.Allocator, text_dir: []const u8, model_dir: []const u8) !Encoder {
         const io = init.io;
@@ -114,56 +117,62 @@ pub const Encoder = struct {
         var runner = try hp.Runner.init(device);
         runner.give_way = .{ .io = io };
         std.debug.print("{s}: prompt weights mapped and kernels built in {d:.1} s\n", .{ device.name(), mtl.clock.seconds() - loading });
-        const cache = prompt_cache.Cache.init(gpa, prompt_cache.Cache.budgetOf(init.environ_map.get("H3_PROMPT_CACHE")));
-        return .{ .enc = enc, .front = front, .tok = tok, .device = device, .text_w = text_w, .front_w = front_w, .runner = runner, .cache = cache };
+        return .{ .enc = enc, .front = front, .tok = tok, .device = device, .gpa = gpa, .text_w = text_w, .front_w = front_w, .runner = runner };
     }
 
     pub fn deinit(e: *Encoder, gpa: std.mem.Allocator) void {
-        e.cache.deinit();
         e.runner.deinit();
         e.front_w.deinit(gpa);
         e.text_w.deinit(gpa);
         e.tok.deinit();
     }
 
-    /// `prompt` (after `options`' references) as tf-h3-image's picture case: with a `request`, its canvas, noise
-    /// and anchors, then text_tags, ids and the refiner's text rows; a safetensors image.
-    pub fn case(e: *Encoder, init: std.process.Init, a: std.mem.Allocator, prompt: []const u8, request: ?Request, options: edit.Options) ![]u8 {
-        const io = init.io;
-        const refs = try edit.References.read(init.gpa, a, e.device, options.references, e.enc.text.hidden);
-        var p: rules.Presentation = undefined;
-        var text: []u16 = undefined;
-        // an edit's vision rows sit inside its ids: only a reference-free prompt's states may be kept
-        if (if (refs.counts.len == 0) e.cache.find(prompt) else null) |kept| {
-            p = .{ .ids = @constCast(kept.ids), .tags = @constCast(kept.tags), .at = &.{} };
-            text = @constCast(kept.text);
-            std.debug.print("{d} tokens; prompt states kept: text encoder and refiner skipped\n", .{p.ids.len});
-        } else {
-            p = try rules.present(a, &e.tok, e.enc.marks, refs.counts, prompt);
-            const pos = try rules.positions(a, p, e.enc.marks, refs.grids);
-            const vision = try refs.vision(a, p, e.enc.marks);
-            if (vision) |v| std.debug.print("{d} references: {d} vision rows at the image pads, DeepStack's added after layers 0 to 2\n", .{ refs.counts.len, v.pads.len });
+    /// `prompt` as tf-h3-image's picture case: canvas, noise, text_tags, ids and the refiner's text rows.
+    pub fn case(e: *Encoder, a: std.mem.Allocator, prompt: []const u8, request: ?Request) ![]u8 {
+        return e.caseOptions(null, a, prompt, request, .{});
+    }
 
-            const rows = try a.alloc(u16, p.ids.len * e.enc.text.hidden);
-            var started = mtl.clock.seconds();
-            try e.runner.encode(&e.text_w, p.ids, pos, vision, rows);
-            std.debug.print("{d} tokens; text encoder, {d} layers: {d:.2} s wall, {d:.2} s GPU, {d:.2} s waited for speech\n", .{ p.ids.len, e.enc.text.layers, mtl.clock.seconds() - started, e.runner.gpu, e.runner.paused });
-            text = try a.alloc(u16, p.ids.len * e.front.hidden);
-            started = mtl.clock.seconds();
-            try e.runner.refine(&e.front_w, rows, text);
-            std.debug.print("condition_proj and the token refiner: {d:.2} s wall, {d:.2} s GPU, {d:.2} s waited for speech\n", .{ mtl.clock.seconds() - started, e.runner.gpu, e.runner.paused });
-            if (refs.counts.len == 0) e.cache.keep(prompt, p.ids, p.tags, text);
-        }
-        e.text = p.ids.len;
+    /// `prompt` and optional edit inputs as tf-h3-image's picture case.
+    pub fn caseOptions(e: *Encoder, io: ?std.Io, a: std.mem.Allocator, prompt: []const u8, request: ?Request, options: edit_options.Options) ![]u8 {
+        const refs = try edit.References.read(e.gpa, a, e.device, options.references, e.enc.text.hidden);
+        const p = try rules.present(a, &e.tok, e.enc.marks, refs.counts, prompt);
+        const pos = try rules.positions(a, p, e.enc.marks, refs.grids);
+        const vision = try refs.vision(a, p, e.enc.marks);
+        const T = p.ids.len;
+        e.text = T;
 
-        var extra: std.ArrayList(fixture.Entry) = .empty;
+        const rows = try a.alloc(u16, T * e.enc.text.hidden);
+        var started = mtl.clock.seconds();
+        try e.runner.encode(&e.text_w, p.ids, pos, vision, rows);
+        if (vision) |v| std.debug.print("{d} references: {d} vision rows at the image pads, DeepStack's added after layers 0 to 2\n", .{ refs.counts.len, v.pads.len });
+        std.debug.print("{d} tokens; text encoder, {d} layers: {d:.2} s wall, {d:.2} s GPU, {d:.2} s waited for speech\n", .{ T, e.enc.text.layers, mtl.clock.seconds() - started, e.runner.gpu, e.runner.paused });
+        const text = try a.alloc(u16, T * e.front.hidden);
+        started = mtl.clock.seconds();
+        try e.runner.refine(&e.front_w, rows, text);
+        std.debug.print("condition_proj and the token refiner: {d:.2} s wall, {d:.2} s GPU, {d:.2} s waited for speech\n", .{ mtl.clock.seconds() - started, e.runner.gpu, e.runner.paused });
+        const ids = try a.alloc(i32, T);
+        for (ids, p.ids) |*o, id| o.* = @intCast(id);
+        var entries: std.ArrayList(fixture.Entry) = .empty;
         if (request) |r| {
+            // the canvas and the seed's starting rows, ahead of the two-byte text so every tensor stays aligned
             const canvas = try hp.picture.canvas(r.size.width, r.size.height, r.min_area);
             const grid = try hp.picture.gridOf(canvas);
+            const start = try hp.picture.startRows(a, grid, r.seed, &torch_noise.randn);
+            const dims = try a.dupe(i32, &.{ @intCast(canvas.width), @intCast(canvas.height), @intCast(r.size.width), @intCast(r.size.height) });
+            try entries.appendSlice(a, &.{
+                .{ .name = "canvas", .dtype = "I32", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(dims[0..2]) },
+                .{ .name = "requested", .dtype = "I32", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(dims[2..4]) },
+                .{ .name = "noise", .dtype = "F32", .shape = try a.dupe(usize, &.{ start.len / hp.picture.row_width, hp.picture.row_width }), .bytes = std.mem.sliceAsBytes(start) },
+            });
             std.debug.print("{d}x{d} drawn on a {d}x{d} canvas ({d} x {d} cells), seed {d}\n", .{ r.size.width, r.size.height, canvas.width, canvas.height, grid.rows, grid.columns, r.seed });
-            try edit.anchors(io, a, options.anchors, &extra);
+            if (options.anchors.len != 0) try edit.anchors(io.?, a, options.anchors, &entries);
         }
-        return hp.case.write(a, e.front.hidden, p, text, request, &torch_noise.randn, extra.items);
+        try entries.appendSlice(a, &.{
+            .{ .name = "text_tags", .dtype = "I32", .shape = &.{T}, .bytes = std.mem.sliceAsBytes(p.tags) },
+            .{ .name = "ids", .dtype = "I32", .shape = &.{T}, .bytes = std.mem.sliceAsBytes(ids) },
+            .{ .name = "text", .dtype = "BF16", .shape = &.{ T, e.front.hidden }, .bytes = std.mem.sliceAsBytes(text) },
+        });
+        return files.image(a, entries.items);
     }
 };
 
@@ -251,9 +260,8 @@ fn selftest(init: std.process.Init, a: std.mem.Allocator, dir: []const u8) !u8 {
     const rand = prng.random();
     const g = tiny_text;
     const f = tiny_front;
-    const scratch = try files.Scratch.init(io, a, dir);
-    defer scratch.deinit(io);
-    const tiny = try Tiny.write(io, a, rand, scratch.path);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const tiny = try Tiny.write(io, a, rand, dir);
 
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -301,7 +309,7 @@ fn selftest(init: std.process.Init, a: std.mem.Allocator, dir: []const u8) !u8 {
     const same = std.mem.eql(u16, enc, again) and std.mem.eql(u16, out, out_again);
     std.debug.print("encoded in {d:.3} s; again, byte for byte the same: {}\n", .{ enc_s, same });
     failed = failed or !same;
-    failed = !try withPicture(&runner, &text_w, io, a, rand, host, scratch.path) or failed;
+    failed = !try withPicture(&runner, &text_w, io, a, rand, host, dir) or failed;
     std.debug.print("{s}\n", .{if (failed) "FAIL" else "PASS every gate"});
     return @intFromBool(failed);
 }

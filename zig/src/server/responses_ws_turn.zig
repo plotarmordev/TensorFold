@@ -59,7 +59,7 @@ fn create(s: *Session, a: Allocator, body: Value) void {
     const ended = for ([_][]const u8{ "completed", "incomplete", "cancelled" }) |k| { // a cut reply is kept as written
         if (std.mem.eql(u8, status, k)) break true;
     } else false;
-    const kept = done.status == 200 and ended;
+    const kept = done.status == 200 and ended and !s.srv.config.confidential; // --confidential caches no turn
     if (kept) remember(s, a, lane, final.?, history.earlier, done.added) else if (done.status != 0) forget(s, body, lane);
     count(s, done.status, if (final) |f| f.strField("id") else null, lane, started);
 }
@@ -134,7 +134,7 @@ fn respond(s: *Session, a: Allocator, body: Value, lane: []const u8, history: *S
     if (generate != .bool) return refuse(s, stream_id, .{ .status = 400, .kind = "invalid_request_error", .message = "generate must be a boolean", .param = "generate" });
     for ([_][]const u8{ "type", "stream_id", "generate" }) |k| _ = body.object.orderedRemove(k);
     var cx: Cx = .{ .a = a };
-    var t = translate_mod.translate(&cx, body, history) catch |e| {
+    var t = translate_mod.translateMode(&cx, body, history, s.srv.config.responses_strict) catch |e| {
         if (e == error.OutOfMemory) cx.message = "out of memory";
         return refuse(s, stream_id, .{ .status = 400, .kind = "invalid_request_error", .code = cx.code, .message = cx.message, .param = cx.param });
     };
@@ -155,7 +155,7 @@ fn respond(s: *Session, a: Allocator, body: Value, lane: []const u8, history: *S
 /// ``generate: false``: the turn's own checks and prompt count, then three events and no engine run.
 fn warm(s: *Session, a: Allocator, cx: *Cx, body: Value, t: translate_mod.Request, out: *events.Lane, opts: responses.TurnOptions) Done {
     const gone: openai.Gone = .{ .conn = s.conn };
-    switch (@import("openai_prepare.zig").prepare(s.srv, a, gone, t.chat, t.format, true)) {
+    switch (@import("openai_prepare.zig").prepare(s.srv, a, gone, t.chat, t.format, true, false)) {
         .cancelled => return .{ .status = 0 },
         .refused => |r| return refuse(s, out.stream_id, Problem.fromPayload(r.status, r.payload)),
         .prepared => |p| {
@@ -170,6 +170,7 @@ fn warm(s: *Session, a: Allocator, cx: *Cx, body: Value, t: translate_mod.Reques
 fn gateProblem(a: Allocator, r: request_gate.Refusal) Problem {
     return switch (r) {
         .draining => .{ .status = 503, .kind = "server_error", .code = wait.restarting.code, .message = wait.restarting.message },
+        .switching => .{ .status = 503, .kind = "server_error", .code = wait.engine_switching.code, .message = wait.engine_switching.message },
         .overloaded => |o| .{ .status = 429, .kind = "rate_limit_error", .code = admission.code(o.reason), .message = admission.message(o.reason) },
         .model_kind => |text| Problem.fromBody(a, 400, text),
         .waiting => |w| blk: {
@@ -179,14 +180,16 @@ fn gateProblem(a: Allocator, r: request_gate.Refusal) Problem {
     };
 }
 
-/// A restricted key sends ``store: false``; its ``previous_response_id`` must be in this socket's cache.
+/// ``store: false`` from a restricted key (its parent cached here) or any under --confidential (which refuses parents).
 fn bodyDenial(s: *const Session, scopes: auth_scope.Scopes, body: Value) ?auth_scope.Denial {
-    if (scopes.admin) return null;
+    const confidential = s.srv.config.confidential;
+    if (scopes.admin and !confidential) return null;
     if (body.get("previous_response_id")) |parent| if (parent != .null) {
+        if (confidential) return .confidential_history; // before the cache is looked at: no parent is ever kept
         if (parent != .string or s.cache.find(parent.string) == null) return .response_history;
     };
-    const store = body.get("store") orelse return .response_storage;
-    if (store != .bool or store.bool) return .response_storage;
+    const store = body.get("store") orelse return if (confidential) .confidential_storage else .response_storage;
+    if (store != .bool or store.bool) return if (confidential) .confidential_storage else .response_storage;
     return null;
 }
 
@@ -215,7 +218,7 @@ fn count(s: *Session, status: u16, id: ?[]const u8, lane: ?[]const u8, started: 
     if (status == 0) return;
     if (s.conn.auth_enabled) s.srv.metrics.httpRequest(s.srv.io, s.conn.key_label orelse "unauthenticated", status);
     const shown = if (lane) |l| (if (l.len == 0) "default" else l) else "-";
-    log.line("{s} \"WS response.create\" {d} id={s} lane={s} {d} ms{s}", .{ s.conn.peer, status, id orelse "-", shown, s.now() - started, log.keySuffix(s.conn) });
+    log.line("{s} \"WS response.create\" {d} id={f} lane={s} {d} ms{s}", .{ s.conn.peer, status, log.Safe{ .text = id orelse "-" }, shown, s.now() - started, log.keySuffix(s.conn) });
 }
 
 /// ``previous_response_id`` read from the connection cache first, then the server store only with ``store: true``.

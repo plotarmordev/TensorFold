@@ -9,36 +9,45 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
         .embedding = if (v.embedding != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, out: []f32) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.embedding.?(x.inner.ptr, s, out);
             }
         }.f else null,
         .readout_finish = if (v.readout_finish != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, logits: []u16) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.readout_finish.?(x.inner.ptr, s, logits);
             }
         }.f else null,
         .prefill = struct {
             fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                if (comptime @hasDecl(H, "preparePageDisk")) x.preparePageDisk(s);
                 return x.inner.vtable.prefill(x.inner.ptr, s);
             }
         }.f,
         .prefill_step = if (v.prefill_step != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                if (comptime @hasDecl(H, "preparePageDisk")) x.preparePageDisk(s);
                 return x.inner.vtable.prefill_step.?(x.inner.ptr, s, max_rows);
             }
         }.f else null,
         .cancel_prefill = if (v.cancel_prefill != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.cancel_prefill.?(x.inner.ptr, s);
             }
         }.f else null,
         .prefill_many = if (v.prefill_many != null) struct {
             fn f(p: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                if (comptime @hasDecl(H, "preparePageDisk")) for (ss) |s| x.preparePageDisk(s);
                 return x.inner.vtable.prefill_many.?(x.inner.ptr, ss);
             }
         }.f else null,
@@ -46,96 +55,133 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
         .first = struct {
             fn f(p: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.first(x.inner.ptr, s, position);
             }
         }.f,
         .queue = struct {
             fn f(p: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.queue(x.inner.ptr, s, feed, position);
             }
         }.f,
         .read = struct {
             fn f(p: *anyopaque, handle: u64) anyerror!u32 {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.read(x.inner.ptr, handle);
             }
         }.f,
         .verify = struct {
             fn f(p: *anyopaque, w: []const be.Window, out: []be.Verified) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.verify(x.inner.ptr, w, out);
             }
         }.f,
         .keep = struct {
             fn f(p: *anyopaque, w: []const be.Window, paths: []const []const u32) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.keep(x.inner.ptr, w, paths);
             }
         }.f,
         .draft = struct {
             fn f(p: *anyopaque, r: []const be.DraftRequest) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.draft(x.inner.ptr, r);
             }
         }.f,
+        .draft_capacity = if (v.draft_capacity != null) struct {
+            fn f(p: *anyopaque, s: *lanes.Stream) u32 {
+                const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                return x.inner.vtable.draft_capacity.?(x.inner.ptr, s);
+            }
+        }.f else null,
+        .proposal_draft = if (v.proposal_draft != null) struct {
+            fn f(p: *anyopaque, r: []const be.DraftRequest) anyerror!void {
+                const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                return x.inner.vtable.proposal_draft.?(x.inner.ptr, r);
+            }
+        }.f else null,
+        .clear_proposals = if (v.clear_proposals != null) struct {
+            fn f(p: *anyopaque, s: *lanes.Stream) void {
+                const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                x.inner.vtable.clear_proposals.?(x.inner.ptr, s);
+            }
+        }.f else null,
         .unspeculate = if (v.unspeculate != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.unspeculate.?(x.inner.ptr, s);
             }
         }.f else null,
         .probabilities = if (v.probabilities != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.probabilities.?(x.inner.ptr, s, out);
             }
         }.f else null,
         .tree = if (v.tree != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.tree.?(x.inner.ptr, s, gpa);
             }
         }.f else null,
         .alternatives = if (v.alternatives != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, out: []be.Alternative) anyerror!usize {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.alternatives.?(x.inner.ptr, s, out);
             }
         }.f else null,
         .prepare_features = if (v.prepare_features != null) struct {
             fn f(p: *anyopaque, taps: []const u32) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.prepare_features.?(x.inner.ptr, taps);
             }
         }.f else null,
         .features = if (v.features != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.features.?(x.inner.ptr, s, taps, start, count);
             }
         }.f else null,
         .first_row = if (v.first_row != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream) anyerror!lanes.LogprobRow {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.first_row.?(x.inner.ptr, s);
             }
         }.f else null,
         .first_masked = if (v.first_masked != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.first_masked.?(x.inner.ptr, s, position, mask);
             }
         }.f else null,
         .score = if (v.score != null) struct {
             fn f(p: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) anyerror!f64 {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.score.?(x.inner.ptr, prompt, labels, logits, mass);
             }
         }.f else null,
         .held = if (v.held != null) struct {
             fn f(p: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 return x.inner.vtable.held.?(x.inner.ptr, s, out);
             }
         }.f else null,
@@ -144,6 +190,7 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
         .release = struct {
             fn f(p: *anyopaque, s: *lanes.Stream) void {
                 const x = H.bind(p);
+                defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
                 x.inner.vtable.release(x.inner.ptr, s);
             }
         }.f,
@@ -245,6 +292,22 @@ test "each forwarded entry calls the family's entry of the same name, once" {
                 Rec.hit(p, "draft");
             }
         }.f,
+        .draft_capacity = struct {
+            fn f(p: *anyopaque, _: *S) u32 {
+                Rec.hit(p, "draft_capacity");
+                return 5;
+            }
+        }.f,
+        .proposal_draft = struct {
+            fn f(p: *anyopaque, _: []const be.DraftRequest) anyerror!void {
+                Rec.hit(p, "proposal_draft");
+            }
+        }.f,
+        .clear_proposals = struct {
+            fn f(p: *anyopaque, _: *S) void {
+                Rec.hit(p, "clear_proposals");
+            }
+        }.f,
         .unspeculate = struct {
             fn f(p: *anyopaque, _: *S) anyerror!void {
                 Rec.hit(p, "unspeculate");
@@ -311,6 +374,14 @@ test "each forwarded entry calls the family's entry of the same name, once" {
     const H = struct {
         inner: be.Backend,
         binds: usize = 0,
+        prepared: usize = 0,
+        flushed: usize = 0,
+        pub fn preparePageDisk(h: *@This(), _: *S) void {
+            h.prepared += 1;
+        }
+        pub fn flushPageDisk(h: *@This()) void {
+            h.flushed += 1;
+        }
         pub fn bind(p: *anyopaque) *@This() {
             const h: *@This() = @ptrCast(@alignCast(p));
             h.binds += 1;
@@ -348,6 +419,12 @@ test "each forwarded entry calls the family's entry of the same name, once" {
     try rec.once("keep");
     try w.draft(p, &.{});
     try rec.once("draft");
+    try std.testing.expectEqual(@as(u32, 5), w.draft_capacity.?(p, &s));
+    try rec.once("draft_capacity");
+    try w.proposal_draft.?(p, &.{});
+    try rec.once("proposal_draft");
+    w.clear_proposals.?(p, &s);
+    try rec.once("clear_proposals");
     try w.unspeculate.?(p, &s);
     try rec.once("unspeculate");
     _ = try w.probabilities.?(p, &s, &probs);
@@ -371,4 +448,10 @@ test "each forwarded entry calls the family's entry of the same name, once" {
     try rec.once("held");
     w.release(p, &s);
     try rec.once("release");
+    try std.testing.expectEqual(@as(usize, 2), h.prepared);
+    try std.testing.expectEqual(h.binds, h.flushed);
+}
+
+test {
+    _ = @import("cuda_proposal_test.zig");
 }

@@ -3,7 +3,7 @@ const std = @import("std");
 const core = @import("core");
 
 const picture = core.picture;
-const b16 = core.bf16_round;
+const b16 = @import("bf16_round"); // the build gives every module this name; the Metal engine's core has no such member
 
 pub const side = 40; // pixels a decoder token covers: the native 20-pixel patch, 2 x 2 merged
 pub const patch = 20;
@@ -72,19 +72,9 @@ pub fn over(c: u8, alpha: u8, bg: u32) u8 {
 
 /// picture.finish's transpose of 4-channel samples into `out`.
 fn orient4(s: picture.Samples, out: []u8) struct { w: usize, h: usize } {
-    const o = if (s.orientation >= 2 and s.orientation <= 8) s.orientation else 1;
-    const w, const h = if (o >= 5) .{ s.height, s.width } else .{ s.width, s.height };
+    const w, const h = picture.orientedSize(s);
     for (0..h) |y| for (0..w) |x| {
-        const sx, const sy = switch (o) {
-            2 => .{ s.width - 1 - x, y },
-            3 => .{ s.width - 1 - x, s.height - 1 - y },
-            4 => .{ x, s.height - 1 - y },
-            5 => .{ y, x },
-            6 => .{ y, s.height - 1 - x },
-            7 => .{ s.width - 1 - y, s.height - 1 - x },
-            8 => .{ s.width - 1 - y, x },
-            else => .{ x, y },
-        };
+        const sx, const sy = picture.orientedFrom(s, x, y);
         @memcpy(out[(y * w + x) * 4 ..][0..4], s.data[(sy * s.width + sx) * 4 ..][0..4]);
     };
     return .{ .w = w, .h = h };
@@ -109,7 +99,7 @@ pub fn patches(a: std.mem.Allocator, img: picture.Rgb) !Prepared {
 
 /// Bytes to patches: decode, then patches; refuses pictures over `max_tokens`.
 pub fn prepare(io: std.Io, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) !Prepared {
-    var img = try decode(io, a, bytes, .{});
+    var img = try decode(io, a, bytes, picture.effectiveLimits());
     defer img.deinit(a);
     if (tokensFor(img.width, img.height) > max_tokens) return error.ImageTooLarge;
     return patches(a, img);
@@ -239,4 +229,41 @@ test "patches: padding reads -1 on the 0-255 scale, the patch rows reorder by 20
     defer a.free(rows);
     patchRows(p, rows);
     try std.testing.expectEqual(b16.bits(1), rows[4 * patch_width]); // token 1's first patch, pixel (0, 0)
+}
+
+test "the alpha turns with the colours: orient4 places pixels as picture.finish does" {
+    const a = std.testing.allocator;
+    var px: [3 * 2 * 4]u8 = undefined;
+    for (&px, 0..) |*v, i| v.* = if (i % 4 == 3) 255 else @intCast(i);
+    for (0..10) |o| {
+        const s: picture.Samples = .{ .width = 3, .height = 2, .channels = 4, .data = &px, .orientation = @intCast(o) };
+        var want = try picture.finish(a, s);
+        defer want.deinit(a);
+        var got: [px.len]u8 = undefined;
+        const size = orient4(s, &got);
+        try std.testing.expectEqual(want.width, size.w);
+        for (0..size.w * size.h) |i| try std.testing.expectEqualSlices(u8, want.pixels[i * 3 ..][0..3], got[i * 4 ..][0..3]);
+    }
+}
+
+test "inkling2 image.prepare honors scoped lower, default and raised decoded image limits" {
+    const a = std.testing.allocator;
+    const pl = @import("sys").picture_limits;
+    const small = try picture.test_png.solid(a, 512, 512);
+    defer a.free(small);
+    {
+        const tight = pl.enter(.{ .side = 256, .pixels = picture.max_pixels, .side_set = true });
+        defer tight.deinit();
+        try std.testing.expectError(error.Oversized, prepare(std.testing.io, a, small, 4096));
+    }
+    var ok = try prepare(std.testing.io, a, small, 4096);
+    defer ok.deinit(a);
+    try std.testing.expectEqual(@as(u32, 13), ok.rows);
+    try std.testing.expectEqual(@as(u32, 13), ok.cols);
+    const big = try picture.test_png.solid(a, 4576, 3900);
+    defer a.free(big);
+    try std.testing.expectError(error.Oversized, prepare(std.testing.io, a, big, 12000));
+    const raised = pl.enter(.{ .side = 8192, .pixels = 20_000_000, .pixels_set = true });
+    defer raised.deinit();
+    try std.testing.expectError(error.ImageTooLarge, prepare(std.testing.io, a, big, 100));
 }

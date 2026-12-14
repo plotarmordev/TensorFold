@@ -3,11 +3,25 @@ const std = @import("std");
 const mtl = @import("metal");
 const src = @import("inkling2_metal");
 const plan = @import("experts_plan.zig");
+const unit_sums = @import("unit_sums.zig");
 
 pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 pub const Format = plan.Format;
 pub const Call = plan.Call;
-pub const Operation = enum { nvfp4_gu, nvfp4_down, mxfp8_gu, mxfp8_down, nvfp4_quantize, mxfp8_quantize, combine };
+pub const Operation = enum {
+    nvfp4_gu,
+    nvfp4_down,
+    mxfp8_gu,
+    mxfp8_down,
+    nvfp4_quantize,
+    mxfp8_quantize,
+    combine,
+    expert_group,
+    nvfp4_gu_grouped,
+    nvfp4_down_grouped,
+    mxfp8_gu_grouped,
+    mxfp8_down_grouped,
+};
 
 pub const function_names = [_][:0]const u8{
     "tf_ink2_nvfp4_gu",
@@ -17,31 +31,47 @@ pub const function_names = [_][:0]const u8{
     "tf_ink2_nvfp4_quantize",
     "tf_ink2_mxfp8_quantize",
     "tf_ink2_combine",
+    "tf_ink2_expert_group",
+    "tf_ink2_nvfp4_gu_grouped",
+    "tf_ink2_nvfp4_down_grouped",
+    "tf_ink2_mxfp8_gu_grouped",
+    "tf_ink2_mxfp8_down_grouped",
 };
 
-/// The grouping launch, then gate-up and down for each format, on simdgroup matrices for GPUs without tensor units.
+/// The grouping launch, then gate-up and down for each format, on simdgroup matrices.
 const mma_names = [_][:0]const u8{ "tf_ink2_mma_group", "tf_ink2_nvfp4_gu_mma", "tf_ink2_nvfp4_down_mma", "tf_ink2_mxfp8_gu_mma", "tf_ink2_mxfp8_down_mma" };
 /// The weight rows a simdgroup-matrix threadgroup takes.
 const mma_tile_rows = 64;
 /// The route pairs one expert may take: a chunk's rows, each of which names an expert once.
-const mma_cap: u32 = 256;
-/// A chunk of at least this many rows takes the simdgroup-matrix kernels, where the GPU has no tensor units.
+pub const mma_cap: u32 = 1024;
+/// A chunk of at least this many rows takes the simdgroup-matrix kernels.
 pub const mma_rows: u32 = 16;
+pub const max_grouped_rows: u32 = plan.max_grouped_rows;
 
 const MmaGroupArgs = extern struct { pairs: u32, experts: u32, cap: u32 };
 const MmaArgs = extern struct { k: u32, n: u32, topk: u32, cap: u32 };
 pub const Globals = struct { amax: Ref, denominator: Ref };
 
+/// The columns the units kernels read a row: experts_units.metal's INK2_GU_K and INK2_DOWN_K.
+const units_gu_k = 2304;
+const units_down_k = 1152;
+const units_names = [_][:0]const u8{ "tf_ink2_nvfp4_gu_units", "tf_ink2_nvfp4_down_units", "tf_ink2_mxfp8_gu_units", "tf_ink2_mxfp8_down_units", "tf_ink2_logits_units", "tf_ink2_dense_units", "tf_ink2_nvfp4_gu_units_t", "tf_ink2_nvfp4_down_units_t", "tf_ink2_mxfp8_gu_units_t", "tf_ink2_mxfp8_down_units_t" };
+
 pub const Pipelines = struct {
+    units: ?[units_names.len]mtl.Pipeline = null,
     entries: [function_names.len]mtl.Pipeline,
     /// Each expert's count, then its route pairs: launches in one encoder run in order, so they share it.
     groups: ?mtl.Buffer = null,
     mma: ?[mma_names.len]mtl.Pipeline = null,
+    group_wide: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device) !Pipelines {
         var out = try loadSource(device, src.experts);
         errdefer out.deinit();
-        if (!device.tensorUnits()) try out.loadMma(device, src.experts_mma);
+        try out.loadMma(device, src.experts_mma);
+        // main's kernels serve every GPU unless TF_INKLING2_UNIT_SUMS=1 asks for the tensor-unit sums
+        const opted = try @import("sys").environment.read(bool, "TF_INKLING2_UNIT_SUMS", false);
+        if (unit_sums.load(device.tensorUnits(), opted)) try out.loadUnits(device, src.experts_units);
         return out;
     }
 
@@ -52,15 +82,38 @@ pub const Pipelines = struct {
         var pipes: [mma_names.len]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (pipes[0..made]) |pipe| pipe.deinit();
-        for (mma_names, &pipes) |name, *pipe| {
-            pipe.* = try mtl.Pipeline.init(device, lib, name, false);
+        for (mma_names, 0..) |name, i| {
+            pipes[i] = try mtl.Pipeline.init(device, lib, name, false);
             made += 1;
+            const need: usize = if (i == 0) 128 else 256;
+            if (pipes[i].maxThreads() < need) return error.ExpertThreads;
         }
+        const wide = try mtl.Pipeline.init(device, lib, "tf_ink2_group_wide", false);
+        errdefer wide.deinit();
+        if (wide.maxThreads() < 256) return error.ExpertThreads;
         const groups = try device.buffer((plan.expert_count + plan.expert_count * mma_cap) * @sizeOf(u32), mtl.ResourceOptions.shared);
         if (p.mma) |old| for (old) |pipe| pipe.deinit();
         if (p.groups) |old| old.deinit();
+        if (p.group_wide) |old| old.deinit();
         p.mma = pipes;
         p.groups = groups;
+        p.group_wide = wide;
+    }
+
+    /// The tensor-unit kernels from `text`; the contract's controls pass an edited one. The GPU must have the units.
+    pub fn loadUnits(p: *Pipelines, device: mtl.Device, text: []const u8) !void {
+        const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
+        defer lib.deinit();
+        var pipes: [units_names.len]mtl.Pipeline = undefined;
+        var made: usize = 0;
+        errdefer for (pipes[0..made]) |pipe| pipe.deinit();
+        for (units_names, &pipes) |name, *pipe| {
+            pipe.* = try mtl.Pipeline.init(device, lib, name, false);
+            made += 1;
+            if (pipe.maxThreads() < 256) return error.ExpertThreads;
+        }
+        if (p.units) |old| for (old) |pipe| pipe.deinit();
+        p.units = pipes;
     }
 
     pub fn loadSource(device: mtl.Device, text: []const u8) !Pipelines {
@@ -72,14 +125,22 @@ pub const Pipelines = struct {
         for (function_names, 0..) |name, i| {
             out.entries[i] = try mtl.Pipeline.init(device, lib, name, false);
             made += 1;
-            if (out.entries[i].maxThreads() < 32) return error.ExpertThreads;
+            const op: Operation = @fromBackingInt(@intCast(i));
+            const need: usize = switch (op) {
+                .expert_group, .combine => 128,
+                .nvfp4_gu_grouped, .nvfp4_down_grouped, .mxfp8_gu_grouped, .mxfp8_down_grouped => 64,
+                else => 32,
+            };
+            if (out.entries[i].maxThreads() < need) return error.ExpertThreads;
         }
         return out;
     }
 
     pub fn deinit(p: *Pipelines) void {
+        if (p.units) |pipes| for (pipes) |pipe| pipe.deinit();
         if (p.mma) |pipes| for (pipes) |pipe| pipe.deinit();
         if (p.groups) |buf| buf.deinit();
+        if (p.group_wide) |pipe| pipe.deinit();
         for (p.entries) |pipe| pipe.deinit();
     }
 
@@ -90,6 +151,10 @@ pub const Pipelines = struct {
 
 fn args(c: Call) plan.MatrixArgs {
     return .{ .k = c.k, .n = c.n, .topk = c.topk, .experts = c.experts };
+}
+
+fn groupedArgs(c: Call) plan.GroupedMatrixArgs {
+    return .{ .rows = c.rows, .k = c.k, .n = c.n, .topk = c.topk, .experts = c.experts };
 }
 
 fn launch(p: *const Pipelines, e: mtl.ComputeEncoder, op: Operation, groups: u32) void {
@@ -173,6 +238,14 @@ pub fn gu(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, scales: Re
 
 /// Each expert's route pairs of `ids` [rows, topk], for the simdgroup-matrix products after it.
 pub fn group(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, c: Call) !void {
+    try plan.check(c);
+    if (c.rows > mma_cap or c.experts > plan.expert_count) return error.BadExpertShape;
+    if (plan.wideGroup(c)) return groupWide(p, e, ids, c);
+    return groupScalar(p, e, ids, c);
+}
+
+/// The current serial grouping launch, retained as the exact device reference.
+pub fn groupScalar(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, c: Call) !void {
     const pipes = p.mma orelse return error.NoSimdgroupMatrices;
     try plan.check(c);
     if (c.rows > mma_cap or c.experts > plan.expert_count) return error.BadExpertShape;
@@ -183,6 +256,20 @@ pub fn group(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, c: Call) !voi
     e.setBuffer(groups, plan.expert_count * @sizeOf(u32), 2);
     e.setValue(MmaGroupArgs{ .pairs = c.rows * c.topk, .experts = c.experts, .cap = mma_cap }, 3);
     e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(c.experts, 1, 1));
+}
+
+/// Wide grouping preserves the serial table's ascending pair order and untouched tail.
+pub fn groupWide(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, c: Call) !void {
+    const wide = p.group_wide orelse return error.NoSimdgroupMatrices;
+    try plan.check(c);
+    if (c.rows > mma_cap or c.experts > plan.expert_count) return error.BadExpertShape;
+    const groups = p.groups.?;
+    e.setPipeline(wide);
+    e.setBuffer(ids.buf, ids.off, 0);
+    e.setBuffer(groups, 0, 1);
+    e.setBuffer(groups, plan.expert_count * @sizeOf(u32), 2);
+    e.setValue(MmaGroupArgs{ .pairs = c.rows * c.topk, .experts = c.experts, .cap = mma_cap }, 3);
+    e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
 }
 
 /// Gate-up, or down (`down`), after `group`: 64 weight rows by bands of 32 of an expert's pairs a threadgroup.
@@ -211,4 +298,111 @@ pub fn mma(p: *const Pipelines, e: mtl.ComputeEncoder, down: bool, x: Ref, w: Re
     e.setBuffer(out.buf, out.off, at + 2);
     e.setValue(MmaArgs{ .k = c.k, .n = c.n, .topk = c.topk, .cap = mma_cap }, at + 3);
     e.dispatchGroups(mtl.Size.of(weight_rows / mma_tile_rows, c.experts, 1), mtl.Size.of(256, 1, 1));
+}
+
+/// gu, or the down products (`down`), after group on the tensor units: an op is 16 of an expert's pairs by 32 rows.
+pub fn units(p: *const Pipelines, e: mtl.ComputeEncoder, down: bool, x: Ref, w: Ref, scales: Ref, nv_globals: ?Globals, out: Ref, c: Call) !void {
+    return launchUnits(p, e, down, c.rows > 512, x, w, scales, nv_globals, out, c);
+}
+
+/// The same products on the turned tiles, 16 rows by 32 of an expert's pairs an op: the same sums, for wide chunks.
+pub fn unitsTurned(p: *const Pipelines, e: mtl.ComputeEncoder, down: bool, x: Ref, w: Ref, scales: Ref, nv_globals: ?Globals, out: Ref, c: Call) !void {
+    return launchUnits(p, e, down, true, x, w, scales, nv_globals, out, c);
+}
+
+fn launchUnits(p: *const Pipelines, e: mtl.ComputeEncoder, down: bool, turned: bool, x: Ref, w: Ref, scales: Ref, nv_globals: ?Globals, out: Ref, c: Call) !void {
+    try plan.check(c);
+    const pipes = p.units orelse return error.NoTensorUnits;
+    if (c.rows > mma_cap or c.experts > plan.expert_count) return error.BadExpertShape;
+    const table = p.groups orelse return error.NoSimdgroupMatrices;
+    const counts = Ref{ .buf = table };
+    const members = Ref{ .buf = table, .off = plan.expert_count * @sizeOf(u32) };
+    const value = MmaArgs{ .k = c.k, .n = c.n, .topk = c.topk, .cap = mma_cap };
+    // Gate and up rows interleave, so gu has two weight rows an output; the kernels fix the columns of each product.
+    const weight_rows = if (down) c.n else 2 * c.n;
+    if (c.k != @as(u32, if (down) units_down_k else units_gu_k) or weight_rows % 32 != 0) return error.BadExpertShape;
+    switch (c.format) {
+        .nvfp4 => {
+            const g = nv_globals orelse return error.MissingNvfp4Globals;
+            for ([_]Ref{ x, w, scales, g.amax, g.denominator, counts, members, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+            e.setValue(value, 8);
+            e.setPipeline(pipes[(if (turned) @as(usize, 6) else 0) + @intFromBool(down)]);
+        },
+        .mxfp8 => {
+            for ([_]Ref{ x, w, scales, counts, members, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+            e.setValue(value, 6);
+            e.setPipeline(pipes[(if (turned) @as(usize, 6) else 0) + 2 + @as(usize, @intFromBool(down))]);
+        },
+    }
+    e.dispatchGroups(mtl.Size.of(if (turned) weight_rows / 16 else (weight_rows + 31) / 32, c.experts, 1), mtl.Size.of(256, 1, 1));
+}
+
+/// Bucket route pairs by expert ID into <= 8-pair work items on GPU without host readback.
+pub fn groupBuckets(p: *const Pipelines, e: mtl.ComputeEncoder, ids: Ref, out: Ref, c: Call) !void {
+    try plan.checkGrouped(c);
+    e.setBuffer(ids.buf, ids.off, 0);
+    e.setBuffer(out.buf, out.off, 1);
+    e.setValue(plan.GroupArgs{ .rows = c.rows, .topk = c.topk, .experts = c.experts }, 2);
+    e.setPipeline(p.get(.expert_group));
+    e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(128, 1, 1));
+}
+
+pub fn nvfp4GuGrouped(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, scales: Ref, amax: Ref, denominator: Ref, group_buf: Ref, out: Ref, c: Call) !void {
+    if (c.format != .nvfp4) return error.WrongExpertFormat;
+    try plan.checkGrouped(c);
+    for ([_]Ref{ x, w, scales, amax, denominator, group_buf, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+    e.setValue(groupedArgs(c), 7);
+    try launchGrid(p, e, .nvfp4_gu_grouped, plan.groupedGeometry(c), &.{ x, w });
+}
+
+pub fn mxfp8GuGrouped(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, scales: Ref, group_buf: Ref, out: Ref, c: Call) !void {
+    if (c.format != .mxfp8) return error.WrongExpertFormat;
+    try plan.checkGrouped(c);
+    for ([_]Ref{ x, w, scales, group_buf, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+    e.setValue(groupedArgs(c), 5);
+    try launchGrid(p, e, .mxfp8_gu_grouped, plan.groupedGeometry(c), &.{ x, w });
+}
+
+pub fn nvfp4DownGrouped(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, w: Ref, scales: Ref, amax: Ref, denominator: Ref, group_buf: Ref, out: Ref, c: Call) !void {
+    if (c.format != .nvfp4) return error.WrongExpertFormat;
+    try plan.checkGrouped(c);
+    for ([_]Ref{ act, w, scales, amax, denominator, group_buf, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+    e.setValue(groupedArgs(c), 7);
+    try launchGrid(p, e, .nvfp4_down_grouped, plan.groupedGeometry(c), &.{ act, w });
+}
+
+pub fn mxfp8DownGrouped(p: *const Pipelines, e: mtl.ComputeEncoder, act: Ref, w: Ref, scales: Ref, group_buf: Ref, out: Ref, c: Call) !void {
+    if (c.format != .mxfp8) return error.WrongExpertFormat;
+    try plan.checkGrouped(c);
+    for ([_]Ref{ act, w, scales, group_buf, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+    e.setValue(groupedArgs(c), 5);
+    try launchGrid(p, e, .mxfp8_down_grouped, plan.groupedGeometry(c), &.{ act, w });
+}
+
+pub fn guGrouped(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, scales: Ref, nv_globals: ?struct { amax: Ref, denominator: Ref }, group_buf: Ref, out: Ref, c: Call) !void {
+    switch (c.format) {
+        .nvfp4 => if (nv_globals) |g| return nvfp4GuGrouped(p, e, x, w, scales, g.amax, g.denominator, group_buf, out, c) else return error.MissingNvfp4Globals,
+        .mxfp8 => return mxfp8GuGrouped(p, e, x, w, scales, group_buf, out, c),
+    }
+}
+
+const LogitArgs = extern struct { rows: u32, vocab: u32 };
+/// Rows of h against the vocabulary on the tensor units: fp32 out[row][v], bf16-rounded and capped as the glue's.
+pub fn logitsUnits(p: *const Pipelines, e: mtl.ComputeEncoder, h: Ref, unembed: Ref, out: Ref, rows: u32, vocab: u32) !void {
+    const pipes = p.units orelse return error.NoTensorUnits;
+    for ([_]Ref{ h, unembed, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+    e.setValue(LogitArgs{ .rows = rows, .vocab = vocab }, 3);
+    e.setPipeline(pipes[4]);
+    e.dispatchGroups(mtl.Size.of((vocab + 31) / 32, (rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
+}
+
+const DenseArgs = extern struct { rows: u32, n: u32, k: u32 };
+/// A prompt's rows of x [rows][k] against a bf16 weight [n][k] on the tensor units; k is 2,304 or 3,072.
+pub fn denseUnits(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, out: Ref, rows: u32, n: u32, k: u32) !void {
+    const pipes = p.units orelse return error.NoTensorUnits;
+    if ((k != 2304 and k != 3072) or rows == 0 or n == 0) return error.BadExpertShape;
+    for ([_]Ref{ x, w, out }, 0..) |b, i| e.setBuffer(b.buf, b.off, i);
+    e.setValue(DenseArgs{ .rows = rows, .n = n, .k = k }, 3);
+    e.setPipeline(pipes[5]);
+    e.dispatchGroups(mtl.Size.of((n + 31) / 32, (rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
 }

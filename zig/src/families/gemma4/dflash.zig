@@ -176,7 +176,7 @@ pub const Drafter = struct {
     /// Chains of up to 15, always drafted, no plain guard: a block costs the same at any depth, a guard bills per row.
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const d = cast(ptr);
-        return .{ .limit_shared_drafts = true, .depth = block_rows - 1, .step_ms = d.step_ms, .prior = &prior, .plain_guard = false, .batched = true, .stream_bytes = d.laneBytes(d.options.capacity) };
+        return .{ .limit_shared_drafts = true, .depth = block_rows - 1, .step_ms = d.step_ms, .prior = &prior, .plain_guard = false, .batched = true, .draft_kv = .{ .bytes = d.laneBytes(d.options.capacity), .dtype = .bf16, .scope = .stream_limit }, .stream_bytes = d.laneBytes(d.options.capacity) };
     }
 
     fn laneBytes(d: *const Drafter, capacity: usize) usize {
@@ -544,6 +544,7 @@ pub const Drafter = struct {
                 const it = items[at];
                 const l = d.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
                 if (it.depth == 0 or it.depth >= block_rows or it.position == 0) return error.DraftDepth;
+                if (it.pending >= cfg.vocab) return error.InvalidGemmaToken; // gemma_embed reads row id unchecked
                 const anchor = it.position - 1;
                 if (l.end != anchor or anchor + block_rows > l.capacity + block_rows) return error.DraftContextGap;
                 if (rows + it.depth + 1 > hold_rows) break;

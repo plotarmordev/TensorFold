@@ -10,6 +10,10 @@ const images = @import("images.zig");
 const audio = @import("audio.zig");
 const Server = @import("server.zig").Server;
 const Value = json.Value;
+
+test {
+    _ = @import("audio_literal_test.zig");
+}
 const Cx = errors.Cx;
 
 /// With image input, `ids` holds each image's tokens, `images` the images and `cache_key` the prompt the cache matches.
@@ -40,22 +44,9 @@ pub fn renderRequest(srv: *Server, cx: *Cx, messages: Value, tools: []const Valu
 
 /// `renderRequest`, and with `starts` the token where each message the template renders begins (sorted, past 0).
 pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, require_off: bool, starts: ?*[]const u32) errors.Refused![]const u32 {
-    const messages_in = if (srv.text.vtable.format == .kimi) messages else try messages_mod.normalizeWith(cx, messages, srv.late_system, srv.needs_user_after_tool, srv.media());
-    const normalized = if (srv.text.vtable.format == .kimi or srv.text.native_deepseek) messages_in else try messages_mod.toolArguments(cx, messages_in);
-    // Flash Next's positional tool_response blocks carry no call IDs.
-    if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and normalized == .array)
-        try messages_mod.orderParallelResults(cx.a, normalized.array);
+    const normalized = try templateMessages(srv, cx, messages);
     var problem: []const u8 = "";
-    const options: model_text.RenderOptions = .{
-        .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
-        .add_generation_prompt = generation,
-        .enable_thinking = thinking,
-        .reasoning_effort = if (thinking) effort else cx.named_effort orelse srv.off_effort,
-        .clear_thinking = cx.clear_thinking,
-        .tool_choice = cx.template_fields.get("tool_choice"),
-        .response_format = cx.template_fields.get("response_format"),
-        .images = srv.info.vision != null,
-    };
+    const options = renderOptions(srv, cx, tools, thinking, effort, generation);
     const rendered = render(srv, cx.a, normalized, options, &problem, starts) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Template => return cx.fail(.request, "{s}", .{problem}),
@@ -82,6 +73,59 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
     if (require_off and !thinking and generation and srv.info.capability(.thinking_applicable) and !srv.thinking_switch and !closed)
         return cx.refuse("thinking off is not supported by this chat template: it has no thinking switch or closable generation prefix");
     return ids;
+}
+
+/// The messages as this template reads them: normalized for it, with call arguments as objects (not Kimi's).
+pub fn templateMessages(srv: *Server, cx: *Cx, messages: Value) errors.Refused!Value {
+    const messages_in = if (srv.text.vtable.format == .kimi) messages else try messages_mod.normalizeWith(cx, messages, srv.late_system, srv.needs_user_after_tool, srv.media());
+    const normalized = if (srv.text.vtable.format == .kimi or srv.text.native_deepseek) messages_in else try messages_mod.toolArguments(cx, messages_in);
+    // Flash Next's positional tool_response blocks carry no call IDs.
+    if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and normalized == .array)
+        try messages_mod.orderParallelResults(cx.a, normalized.array);
+    return normalized;
+}
+
+/// ``hidden_tools`` as a list of strings, from the request fields (a chat plan copies it) or a whole body's kwargs.
+fn hiddenTools(fields: Value) ?Value {
+    const list = fields.get("hidden_tools") orelse blk: {
+        const kwargs = fields.get("chat_template_kwargs") orelse return null;
+        break :blk kwargs.get("hidden_tools") orelse return null;
+    };
+    if (list != .array) return null;
+    for (list.array) |item| if (item != .string) return null;
+    return list;
+}
+
+test "hiddenTools: a list of strings from the request fields or the whole body, nothing else" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { body: []const u8, want: ?usize }{
+        .{ .body = "{}", .want = null },
+        .{ .body = "{\"hidden_tools\":[\"a\",\"b\"]}", .want = 2 },
+        .{ .body = "{\"chat_template_kwargs\":{\"hidden_tools\":[\"a\"]}}", .want = 1 },
+        .{ .body = "{\"hidden_tools\":\"a\"}", .want = null },
+        .{ .body = "{\"hidden_tools\":[\"a\",1]}", .want = null },
+    };
+    for (cases) |c| {
+        const got = hiddenTools((try json.parse(a, c.body)).ok);
+        try std.testing.expectEqual(c.want, if (got) |g| g.array.len else null);
+    }
+}
+
+/// The template switches a request renders with.
+pub fn renderOptions(srv: *const Server, cx: *const Cx, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool) model_text.RenderOptions {
+    return .{
+        .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
+        .add_generation_prompt = generation,
+        .enable_thinking = thinking,
+        .reasoning_effort = if (thinking) effort else cx.named_effort orelse srv.off_effort,
+        .clear_thinking = cx.clear_thinking,
+        .tool_choice = cx.template_fields.get("tool_choice"),
+        .response_format = cx.template_fields.get("response_format"),
+        .hidden_tools = hiddenTools(cx.template_fields),
+        .images = srv.info.vision != null,
+    };
 }
 
 /// Info.thinking_switch at start-up: a simple chat's explicit off passes the same render and refusal as a request.
@@ -111,8 +155,10 @@ fn render(srv: *Server, a: std.mem.Allocator, messages: Value, options_: model_t
     var options = options_;
     if (starts != null) options.message_starts = &bytes;
     // audio input: the messages the chat template renders (audio.zig)
-    const view = if (srv.info.audio) |o| try audio.forTemplate(a, messages, o.locator) else messages;
-    var rendered = try srv.text.render(a, view, options, problem);
+    const literal = try @import("audio_literal.zig").prepare(a, messages, if (srv.info.audio) |o| o.locator else "", srv.text, options);
+    const view = if (srv.info.audio) |o| try audio.forTemplate(a, literal.messages, o.locator) else messages;
+    var rendered = try literal.restore(a, try srv.text.render(a, view, options, problem));
+    if (literal.marker != null) bytes = &.{};
     if (srv.info.vision) |v| if (v.video) |o| if (o.video_text.len > 0) {
         const word = try srv.text.tokenString(a, o.video_token);
         rendered = try rendered.replaceTemplate(a, o.video_text, word);
@@ -121,6 +167,18 @@ fn render(srv: *Server, a: std.mem.Allocator, messages: Value, options_: model_t
     const ids = try rendered.encode(srv.text, a, problem);
     if (starts) |out| out.* = try @import("message_starts.zig").tokens(srv.text, a, rendered, ids, bytes);
     return .{ .ids = ids, .closed = templateClosed(rendered, srv.markers.close) };
+}
+
+/// The template's text for `messages`; with image input, a marker the text spells is ordinary text (images.zig).
+pub fn renderText(srv: *Server, a: std.mem.Allocator, messages: Value, options: model_text.RenderOptions, problem: *[]const u8) model_text.Error!model_text.Rendered {
+    const literal = try @import("audio_literal.zig").prepare(a, messages, if (srv.info.audio) |o| o.locator else "", srv.text, options);
+    const view = if (srv.info.audio) |o| try audio.forTemplate(a, literal.messages, o.locator) else messages;
+    var rendered = try literal.restore(a, try srv.text.render(a, view, options, problem));
+    if (srv.info.vision) |v| if (v.video) |o| if (o.video_text.len > 0) {
+        const word = try srv.text.tokenString(a, o.video_token);
+        rendered = try rendered.replaceTemplate(a, o.video_text, word);
+    };
+    return rendered;
 }
 
 /// The template's generation prompt (thinking on or off): what a probe conversation renders past its history.
@@ -158,8 +216,73 @@ pub fn replySpans(srv: *Server, cx: *Cx, prompt: []const u32) errors.Refused![]c
     return spans.items;
 }
 
-/// A request's prompt: raw text or ids for a completion, else the chat template's, with its history length.
+/// A request's prompt (raw text or ids, else the chat template's) and its marks; an exact memo hit is the same result.
 pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
+    comptime {
+        const want = [_][]const u8{ "ids", "history_len", "rewind_len", "user_end", "images", "audios", "cache_key", "frames", "message_starts" };
+        const names = @typeInfo(Rendered).@"struct".field_names;
+        if (names.len != want.len) @compileError("prompt memo: Rendered fields changed");
+        for (names, want) |n, w| if (!std.mem.eql(u8, n, w)) @compileError("prompt memo: Rendered field mismatch");
+    }
+    if (input.prompt == null) cx.template_fields = input.fields;
+    const key = try memoKey(srv, cx, input, thinking, effort);
+    if (key) |k| if (try srv.prompt_memo.get(srv.io, cx.a, k)) |hit|
+        return .{ .ids = hit.ids, .history_len = hit.history_len, .rewind_len = hit.rewind_len, .user_end = hit.user_end, .message_starts = hit.message_starts };
+    const out = try prepareFull(srv, cx, input, thinking, effort);
+    if (key) |k| if (out.images.len == 0 and out.audios.len == 0 and out.cache_key.len == 0 and out.frames.len == 0)
+        srv.prompt_memo.put(srv.io, k, .{ .ids = out.ids, .history_len = out.history_len, .rewind_len = out.rewind_len, .user_end = out.user_end, .message_starts = out.message_starts });
+    return out;
+}
+
+/// Every input a text-only preparation reads, as key bytes; null where the memo must not serve (media, prefill, time).
+fn memoKey(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (!srv.prompt_memo.enabled or input.prefill or srv.info.vision != null or srv.info.audio != null) return null;
+    const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt; // states under one salt serve only it
+    var k: @import("prompt_memo.zig").Key = .{ .a = cx.a };
+    try k.bytes('v', "tf-prompt-memo-1");
+    try k.int(@intFromPtr(srv.text.ctx));
+    try k.int(@intFromPtr(srv.text.vtable));
+    try k.int(salt);
+    if (input.prompt) |p| switch (p) {
+        .text => |t| {
+            try k.bytes('t', t); // a raw prompt: the tokenizer's ids alone
+            return k.out.items;
+        },
+        .ids => return null,
+    };
+    // the text's whole template set, told once per model; none (unknown, uncopied or clock-reading) caches nothing
+    const templates = srv.prompt_memo.template orelse return null;
+    if (srv.text.vtable.format != .template or srv.prompt_memo.owner != srv.text.ctx) return null;
+    try k.bytes('T', templates);
+    try k.flag('1', srv.text.native_inkling2);
+    try k.flag('2', srv.text.native_deepseek);
+    try k.flag('3', srv.text.deferred_native);
+    try k.bytes('4', srv.late_system);
+    try k.flag('5', srv.needs_user_after_tool);
+    try k.flag('6', srv.thinking_switch);
+    try k.flag('7', srv.info.prompt_cache);
+    try k.flag('8', srv.chunks.step > 0);
+    try k.flag('9', srv.info.capability(.thinking_applicable));
+    try k.bytes('N', srv.info.name);
+    const media = srv.media(); // the message normalization reads which parts this server takes
+    inline for (.{ "native_deepseek", "images", "videos", "pdfs", "audio" }, 0..) |name, i| try k.flag('m' + @as(u8, i), @field(media, name));
+    try k.bytes('P', media.image_type);
+    try k.int(media.max_images);
+    try k.bytes('C', srv.markers.close);
+    try k.optional('O', srv.off_effort);
+    try k.flag('h', thinking);
+    try k.optional('e', effort);
+    try k.flag('x', input.explicit_off);
+    try k.flag('c', cx.clear_thinking);
+    try k.optional('E', cx.named_effort);
+    try k.value(input.messages);
+    try k.int(input.tools.len);
+    for (input.tools) |tool| try k.value(tool);
+    try k.value(input.fields);
+    return k.out.items;
+}
+
+fn prepareFull(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
     if (input.prompt) |p| switch (p) {
         .text => |t| return .{ .ids = srv.text.encode(cx.a, t, true) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -168,6 +291,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
         .ids => |ids| return .{ .ids = ids },
     };
     cx.template_fields = input.fields;
+    if (input.prefill) return @import("prefill.zig").prepare(srv, cx, input, thinking, effort);
     var message_starts: []const u32 = &.{};
     const marks = srv.info.prompt_cache or srv.chunks.step > 0; // read only by the prompt cache and prompt cuts
     const prompt = try renderStarts(srv, cx, input.messages, input.tools, thinking, effort, true, input.explicit_off, if (marks) &message_starts else null);
@@ -177,7 +301,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
     if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.tools, thinking, effort, history, history_len);
     // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
-    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
+    if (try images.expandWithLimits(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, srv.imageLimitsFor(input.image_bytes, input.image_picture), srv.imageCache())) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
     // audio input: the rendered prompt with each clip's rows (audio.zig)
     if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
     const count = if (input.messages == .array) input.messages.array.len else 0;

@@ -25,6 +25,11 @@ fn mirror(x: []f64, w: []f64, k: usize, rows: usize, n: usize) void {
     };
 }
 
+/// A product's launched rows: the whole kernel runs whole 64-row tiles, past the rows a gate checks.
+fn launched(self: *const H3) usize {
+    return if (self.which == .product or self.which == .product_swiglu) (self.shape.rows + 63) / 64 * 64 else self.shape.rows;
+}
+
 /// Tile sizes: most whole, some short (the last rows of a segment), never empty.
 fn sizes(self: *H3, n: usize, rng: std.Random) ![]i32 {
     const v = try self.arena.allocator().alloc(i32, n);
@@ -37,7 +42,7 @@ pub fn prepare(self: *H3, s: c.Shape, fill: g.Fill, rng: std.Random) !bool {
     const stress = fill == .stress;
     self.in = .{ .rows = s.rows, .n = s.n, .k = s.k, .heads = heads, .slots = slots };
     switch (self.which) {
-        .rows_in, .modulation => {
+        .rows_in, .rows_out, .modulation => {
             const lo: f64 = if (stress) -6 else -1;
             const xr = s.rows;
             const half = self.which != .rows_in;
@@ -53,48 +58,11 @@ pub fn prepare(self: *H3, s: c.Shape, fill: g.Fill, rng: std.Random) !bool {
             try self.upload(x, half);
             try self.upload(w, self.which == .modulation);
             try self.upload(b, self.which == .modulation);
-            try self.output(s.rows * s.n * 2);
+            try self.output(s.rows * s.n * @as(usize, if (self.which == .rows_out) 4 else 2));
         },
-        .head_norm => {
-            // a x (rows, k) bf16, the norm's weight/table like final_norm's, the head's (n, k) f32 rows and bias
-            const C = s.k;
-            const x = try self.values(s.rows * C, 0, 2, fill, rng, true, true);
-            const w = try self.values(C, 0.5, 1.5, .random, rng, true, false);
-            const tab = try self.values(2 * C, 0, 0.5, .random, rng, true, false);
-            const hw = try self.values(s.n * C, -1, 1, fill, rng, false, false);
-            const hb = try self.values(s.n, -0.5, 0.5, fill, rng, false, false);
-            const line = try al.alloc(i32, s.rows);
-            @memset(line, 0);
-            self.in.a = x;
-            self.in.d = w;
-            self.in.f = tab[C..];
-            self.in.g = tab[0..C];
-            self.in.b = hw;
-            self.in.e = hb;
-            try self.upload(x, true);
-            try self.upload(w, true);
-            try self.upload(tab, true);
-            try self.ints(line);
-            try self.upload(hw, false);
-            try self.upload(hb, false);
-            try self.output(s.rows * s.n * 4);
-        },
-        .euler => {
-            const x = try self.values(s.rows * s.n, -2, 2, fill, rng, false, true);
-            const v = try self.values(s.rows * s.n, -2, 2, .random, rng, false, false);
-            const fresh = try al.alloc(f32, x.len);
-            for (fresh, x) |*o, val| o.* = @floatCast(val);
-            self.in.a = x;
-            self.in.b = v;
-            self.in.scale = 0.2;
-            try self.output(x.len * 4);
-            self.fresh = std.mem.sliceAsBytes(fresh);
-            try self.upload(v, false);
-        },
-        .norm, .norm_quant, .gate_add => {
+        .norm, .final_norm, .gate_add => {
             const C = s.n;
             if (self.which != .gate_add and s.k != C) return false;
-            if (self.which == .norm_quant and C % 256 != 0) return false; // S holds a scale a 256-value block
             // terms of one sign: no cancellation hides an intermediate rounding from the bound
             const x = try self.values(s.rows * C, 0, 2, fill, rng, true, true);
             const y = try self.values(s.rows * C, 0, 2, .random, rng, true, false);
@@ -107,21 +75,25 @@ pub fn prepare(self: *H3, s: c.Shape, fill: g.Fill, rng: std.Random) !bool {
             self.in.e = tab[2 * C .. 3 * C];
             self.in.f = tab[C .. 2 * C];
             self.in.g = tab[0..C];
+            if (self.which == .final_norm) {
+                // the final table is (shift, scale) a line
+                self.in.g = tab[0..C];
+                self.in.f = tab[C .. 2 * C];
+            }
             const line = try al.alloc(i32, s.rows);
             @memset(line, 0);
             const fresh = try al.alloc(u16, x.len);
             for (fresh, x) |*o, v| o.* = c.toBf16(@floatCast(v));
-            try self.output(x.len * 2);
-            self.fresh = std.mem.sliceAsBytes(fresh);
+            if (self.which == .final_norm) try self.upload(x, true) else {
+                try self.output(x.len * 2);
+                self.fresh = std.mem.sliceAsBytes(fresh);
+            }
             try self.upload(y, true);
             try self.upload(w, true);
             try self.upload(tab, true);
             try self.ints(line);
             if (self.which == .norm) try self.output(x.len * 2);
-            if (self.which == .norm_quant) {
-                try self.output(x.len); // Q: each row's int8 values
-                try self.output(s.rows * (s.n / 256) * 4); // S: each row's scale a 256-value block
-            }
+            if (self.which == .final_norm) try self.output(x.len * 2);
         },
         .gate_mix => {
             const R = s.rows;
@@ -244,30 +216,55 @@ pub fn prepare(self: *H3, s: c.Shape, fill: g.Fill, rng: std.Random) !bool {
             self.outs = rows * heads * 128;
             return true;
         },
-        .far_pool => {
-            // K then V, each [heads, far_slots, 128], in one output pooled in place past `far_tiles`
-            const n = heads * t.far_slots * 128;
-            const lo: f64 = if (stress) -16 else -2;
-            const kv = try self.values(2 * n, lo, -lo, fill, rng, true, true);
-            const fresh = try al.alloc(u16, kv.len);
-            for (fresh, kv) |*o, v| o.* = c.toBf16(@floatCast(v));
-            self.in = .{ .a = kv, .ints = &[_]i32{ t.far_first, t.far_tiles }, .rows = s.rows, .n = s.n, .k = s.k, .heads = heads, .slots = t.far_slots };
-            try self.output(kv.len * 2);
-            self.fresh = std.mem.sliceAsBytes(fresh);
-            self.outs = kv.len;
-            return true;
+        .product, .product_ragged => {
+            // gate 4's mirror stays exact in fp32 (|terms| <= 32^2, k / 2 of one sign) and passes fp16's range
+            const lo: f64 = if (stress) -4 else -1;
+            const x = try self.values(s.rows * s.k, lo, -lo, fill, rng, true, true);
+            const w = try self.values(s.n * s.k, lo, -lo, fill, rng, true, false);
+            if (stress) mirror(x, w, s.k, s.rows, s.n);
+            const pad = try self.values((launched(self) - s.rows) * s.k, lo, -lo, .random, rng, true, false);
+            const bias = try al.alloc(f64, s.n);
+            @memset(bias, 0);
+            self.in.a = x;
+            self.in.b = w;
+            self.in.d = bias;
+            try self.upload(if (pad.len == 0) x else try std.mem.concat(al, f64, &.{ x, pad }), true);
+            try self.upload(w, true);
+            try self.output(launched(self) * s.n * 2);
+            try self.baseOutput(launched(self) * s.n * 2);
+        },
+        .product_swiglu, .product_swiglu_ragged => {
+            if (s.n % 64 != 0) return false;
+            const lo: f64 = if (stress) -4 else -1;
+            const x = try self.values(s.rows * s.k, lo, -lo, fill, rng, true, true);
+            const w = try self.values(2 * s.n * s.k, lo, -lo, fill, rng, true, false);
+            if (stress) {
+                // mirror value rows (fp32 cancels to 4, fp16/bf16 blow up) and keep gate positive (~4)
+                mirror(x, w[s.n * s.k ..], s.k, s.rows, s.n);
+                @memset(w[0 .. s.n * s.k], 0);
+                for (0..s.n) |o| for (0..4) |i| {
+                    w[o * s.k + i] = 1;
+                };
+            }
+            const pad = try self.values((launched(self) - s.rows) * s.k, lo, -lo, .random, rng, true, false);
+            self.in.a = x;
+            self.in.b = w;
+            try self.upload(if (pad.len == 0) x else try std.mem.concat(al, f64, &.{ x, pad }), true);
+            try self.upload(w, true);
+            try self.output(launched(self) * s.n * 2);
+            try self.baseOutput(launched(self) * 2 * s.n * 2);
+            try self.baseOutput(launched(self) * s.n * 2);
         },
     }
     self.outs = switch (self.which) {
-        .rows_in, .head_norm, .swiglu, .swiglu_gate_first, .modulation => s.rows * s.n,
+        .rows_in, .rows_out, .swiglu, .swiglu_gate_first, .modulation, .product, .product_ragged, .product_swiglu, .product_swiglu_ragged => s.rows * s.n,
         .norm => 2 * s.rows * s.n,
-        .norm_quant => s.rows * (3 * s.n + s.n / 64),
-        .euler, .gate_add, .gate_mix => s.rows * s.n,
+        .final_norm, .gate_add, .gate_mix => s.rows * s.n,
         .heads => 3 * heads * slots * 128,
         .pool => 3 * heads * s.rows * 128,
         .tile_scores => heads * s.rows * s.rows,
         .coarse => heads * s.rows * 128,
-        .attention, .far_pool => unreachable,
+        .attention => unreachable,
     };
     return true;
 }
@@ -281,16 +278,16 @@ pub fn launch(self: *H3, e: mtl.ComputeEncoder) !void {
     const eps = [1]f32{1e-5};
     e.setPipeline(self.pipe);
     switch (self.which) {
-        .rows_in, .modulation => {
+        .rows_in, .rows_out, .modulation => {
             for (0..3) |i| bind(self, e, i, i);
             e.setValue([4]i32{ @intCast(s.rows), @intCast(s.k), @intCast(s.n), 0 }, 3);
             bind(self, e, 3, 4);
             if (self.which == .modulation) {
                 e.setValue([6]i32{ @intCast(s.rows), @intCast(s.k), @intCast(s.n), 3, 6, @intCast(s.n / 18) }, 3);
                 e.dispatchGroups(mtl.Size.of((s.n + 7) / 8, 1, 1), mtl.Size.of(256, 1, 1));
-            } else e.dispatchThreads(mtl.Size.of(s.n, s.rows, 1), mtl.Size.of(64, 16, 1));
+            } else if (self.which == .rows_in) e.dispatchThreads(mtl.Size.of(s.n, s.rows, 1), mtl.Size.of(64, 16, 1)) else e.dispatchGroups(mtl.Size.of(s.n, s.rows, 1), mtl.Size.of(32, 1, 1));
         },
-        .norm, .norm_quant => {
+        .norm => {
             // X (in place), Y, W, the gate table, the tables, LINE; then the normed rows
             for (0..3) |i| bind(self, e, i, i);
             bind(self, e, 3, 3);
@@ -299,7 +296,6 @@ pub fn launch(self: *H3, e: mtl.ComputeEncoder) !void {
             e.setValue([6]i32{ @intCast(s.rows), @intCast(s.n), 1, 2, 1, 0 }, 6);
             e.setValue(eps, 7);
             bind(self, e, 5, 8);
-            if (self.which == .norm_quant) bind(self, e, 6, 9);
             e.dispatchGroups(mtl.Size.of(s.rows, 1, 1), mtl.Size.of(32, 1, 1));
         },
         .gate_add => {
@@ -309,19 +305,15 @@ pub fn launch(self: *H3, e: mtl.ComputeEncoder) !void {
             e.setValue([4]i32{ @intCast(s.rows), @intCast(s.n), 1, 2 }, 4);
             e.dispatchGroups(mtl.Size.of(s.rows, 1, 1), mtl.Size.of(32, 1, 1));
         },
-        .head_norm => {
-            for (0..6) |i| bind(self, e, i, i);
-            e.setValue([3]i32{ @intCast(s.rows), @intCast(s.k), @intCast(s.n) }, 6);
-            e.setValue(eps, 7);
-            bind(self, e, 6, 8);
-            e.dispatchGroups(mtl.Size.of(s.rows, 1, 1), mtl.Size.of(256, 1, 1));
-        },
-        .euler => {
+        .final_norm => {
             bind(self, e, 0, 0);
-            bind(self, e, 1, 1);
-            e.setValue([1]i32{@intCast(s.rows * s.n)}, 2);
-            e.setValue([1]f32{@floatCast(self.in.scale)}, 3);
-            e.dispatchThreads(mtl.Size.of(s.rows * s.n, 1, 1), mtl.Size.of(256, 1, 1));
+            bind(self, e, 2, 1);
+            bind(self, e, 3, 2);
+            bind(self, e, 4, 3);
+            e.setValue([2]i32{ @intCast(s.rows), @intCast(s.n) }, 4);
+            e.setValue(eps, 5);
+            bind(self, e, 5, 6);
+            e.dispatchGroups(mtl.Size.of(s.rows, 1, 1), mtl.Size.of(32, 1, 1));
         },
         .gate_mix => {
             for (0..4) |i| bind(self, e, i, i);
@@ -366,13 +358,76 @@ pub fn launch(self: *H3, e: mtl.ComputeEncoder) !void {
             bind(self, e, 6, 8);
             e.dispatchGroups(mtl.Size.of(s.rows, heads, 1), mtl.Size.of(256, 1, 1));
         },
-        .far_pool => {
-            // V's byte offset: K's bf16 values are half of `a`'s count, two bytes each
-            const v_at = self.in.a.len;
-            e.setBuffer(self.bufs[0].buf, self.bufs[0].off, 0);
-            e.setBuffer(self.bufs[0].buf, self.bufs[0].off + v_at, 1);
-            e.setValue([1]i32{t.far_first}, 2);
-            e.dispatchGroups(mtl.Size.of(s.rows, heads, 1), mtl.Size.of(64, 1, 1));
-        },
+        .product, .product_ragged => product(self, e, self.pipe, 2, 6, 128),
+        .product_swiglu, .product_swiglu_ragged => productSwiglu(self, e, self.pipe, 2, 6, true),
     }
+}
+
+fn productSwiglu(self: *H3, e: mtl.ComputeEncoder, pipe: mtl.Pipeline, out: usize, swizzle: u5, gate_first: bool) void {
+    const s = self.shape;
+    const band = @as(usize, 1) << swizzle;
+    const tn = s.n / 64;
+    const tm = (launched(self) + 63) / 64;
+    var p: [16]i32 = @splat(0);
+    for ([_]usize{ launched(self), s.n, s.k, s.k, s.k, s.n, tn, tm, swizzle, s.k / 256, @intFromBool(gate_first) }, 0..) |v, i| p[i] = @intCast(v);
+    e.setPipeline(pipe);
+    bind(self, e, 0, 0);
+    bind(self, e, 1, 1);
+    e.setBytes(std.mem.asBytes(&p), 2);
+    bind(self, e, out, 3);
+    e.dispatchGroups(mtl.Size.of(tn * band, (tm + band - 1) / band, 1), mtl.Size.of(32, 4, 1));
+}
+
+/// block.zig's product launch: x, w, the sizes, d into buffer `out`; `swizzle` and `threads` as the kernel runs them.
+fn product(self: *H3, e: mtl.ComputeEncoder, pipe: mtl.Pipeline, out: usize, swizzle: u5, threads: usize) void {
+    const s = self.shape;
+    const band = @as(usize, 1) << swizzle;
+    const tn = s.n / 128;
+    const tm = (launched(self) + 63) / 64;
+    var p: [16]i32 = @splat(0);
+    for ([_]usize{ launched(self), s.n, s.k, s.k, s.k, s.n, tn, tm, swizzle, s.k / 256 }, 0..) |v, i| p[i] = @intCast(v);
+    e.setPipeline(pipe);
+    bind(self, e, 0, 0);
+    bind(self, e, 1, 1);
+    e.setBytes(std.mem.asBytes(&p), 2);
+    bind(self, e, out, 3);
+    e.dispatchGroups(mtl.Size.of(tn * band, (tm + band - 1) / band, 1), mtl.Size.of(32, 4, threads / 128));
+}
+
+/// The replaced MLX kernel's bytes on the prepared inputs, written to the scratch buffer.
+pub fn replaced(self: *H3) ![]const u8 {
+    const rows = launched(self);
+    const s = self.shape;
+    const len = rows * s.n * 2;
+    if (self.which == .product_swiglu or self.which == .product_swiglu_ragged) {
+        const out = self.rig.bytes(self.bufs[4], len);
+        @memset(out, 0xff);
+        const p = self.rig.begin();
+        const wide_n = 2 * s.n;
+        const band: usize = @as(usize, 1) << 6;
+        const tn = wide_n / 128;
+        const tm = (rows + 63) / 64;
+        var pp: [16]i32 = @splat(0);
+        for ([_]usize{ rows, wide_n, s.k, s.k, s.k, wide_n, tn, tm, 6, s.k / 256 }, 0..) |v, i| pp[i] = @intCast(v);
+        p.e.setPipeline(self.base.?);
+        bind(self, p.e, 0, 0);
+        bind(self, p.e, 1, 1);
+        p.e.setBytes(std.mem.asBytes(&pp), 2);
+        bind(self, p.e, 3, 3);
+        p.e.dispatchGroups(mtl.Size.of(tn * band, (tm + band - 1) / band, 1), mtl.Size.of(32, 4, 1));
+        p.e.barrier();
+        p.e.setPipeline(self.base_swiglu.?);
+        bind(self, p.e, 3, 0);
+        p.e.setValue([3]i32{ @intCast(rows), @intCast(s.n), 1 }, 1);
+        bind(self, p.e, 4, 2);
+        p.e.dispatchThreads(mtl.Size.of(s.n, rows, 1), mtl.Size.of(256, 1, 1));
+        try self.rig.finish(p);
+        return out;
+    }
+    const out = self.rig.bytes(self.bufs[3], len);
+    @memset(out, 0xff);
+    const p = self.rig.begin();
+    product(self, p.e, self.base.?, 3, 2, 256);
+    try self.rig.finish(p);
+    return out;
 }

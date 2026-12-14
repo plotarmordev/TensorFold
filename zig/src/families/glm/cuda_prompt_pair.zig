@@ -1,4 +1,5 @@
 //! A prompt step of two chunks in one pass (TF_GLM_PROMPT_PAIR): each chunk's exchanges under the other's sites.
+const trace = @import("cuda_prefill_trace.zig");
 const std = @import("std");
 const cuda = @import("cuda");
 const fw = @import("cuda_forward.zig");
@@ -77,11 +78,16 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     const pair = if (e.pair) |*p| p else return error.BadChunk;
     if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
     if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
+    for (part) |id| if (id >= e.c.vocab) return error.TokenOutsideVocabulary; // pairBody embeds staged ids unchecked
+    const pair_stamp = trace.span(e.stream, .paired_prefill);
+    defer pair_stamp.end();
     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
+    const gate_stamp = trace.span(e.stream, .gate);
     e.gate(cancel) catch |err| {
         if (err == error.Cancelled) try snapshots.interrupted(e, marks, @intCast(start));
         return err;
     };
+    gate_stamp.end();
     var one: [1]fw.Rank = undefined;
     var two: [1]fw.Rank = undefined;
     var fa = e.view(&e.bp, &one);
@@ -99,31 +105,43 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     st.pending = ra;
     st.prompt = true;
     const ids: []const i32 = @ptrCast(part);
-    try cuda.copy_source.enqueue(e.d, e.bp.ids, std.mem.sliceAsBytes(ids[0..ra]), e.stream);
-    try cuda.copy_source.enqueue(e.d, pair.bp.ids, std.mem.sliceAsBytes(ids[ra .. ra + rb]), e.stream);
+    try uploadIds(pair, e, ids[0..ra], ids[ra .. ra + rb]);
     const last = start + ra + rb == len;
     try fw.Forward.pairBody(&fa, &fb, ra, rb, last);
     pair.steps += 1;
     e.index_splits += @intFromBool(split);
+    trace.part(0, ra);
+    trace.context(null, null, .chunk);
     try mtpRows(e, &fa, ids[1 .. ra + 1], e.bp.fnormed);
+    var commit_stamp = trace.span(e.stream, .commit);
     try fa.commit(ra);
+    commit_stamp.end();
     st.pending = rb;
     st.prompt = true;
     var first: ?u32 = null;
+    trace.part(ra, rb);
     if (last) {
+        const draw_stamp = trace.span(e.stream, .draw);
         var t: [1]u32 = undefined;
         try e.draw(pair.bp.logits, 1, len, 0, &t);
         first = t[0];
+        draw_stamp.end();
         try e.holdPrompt(pair.bp.fnormed + (rb - 1) * e.c.hidden * 2);
     }
     try mtpRows(e, &fa, ids[ra + 1 ..], pair.bp.fnormed); // the MTP head on a's buffers, over b's rows
+    commit_stamp = trace.span(e.stream, .commit);
     try fa.commit(rb);
+    commit_stamp.end();
     return first;
 }
 
 /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
-fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
+pub fn mtpRows(e: anytype, f: anytype, nxt: []const i32, hidden: u64) !void {
     if (!e.mtp or nxt.len == 0) return;
+    const context = trace.mtpContext(nxt.len);
+    defer context.end();
+    const stamp = trace.span(e.stream, .mtp);
+    defer stamp.end();
     try f.mtpMode(nxt, &.{hidden}, false);
     try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
 }
@@ -138,6 +156,13 @@ test "a prompt step takes the next chunk when it holds min_rows or more and no k
     try std.testing.expect(takesTwo(2 * C, 5 * C, 3, &.{}));
     try std.testing.expect(!takesTwo(0, 3 * C, 3, &.{C})); // a state kept at the next chunk's start: that chunk starts a step
     try std.testing.expect(takesTwo(0, 3 * C, 3, &.{ 2 * C, 3 * C })); // marks past the pair
+}
+
+fn uploadIds(pair: *const Pair, e: anytype, ids_a: []const i32, ids_b: []const i32) !void {
+    try fw.checkTokenIds(ids_a, e.c.vocab);
+    try fw.checkTokenIds(ids_b, e.c.vocab);
+    try cuda.copy_source.enqueue(e.d, e.bp.ids, std.mem.sliceAsBytes(ids_a), e.stream);
+    try cuda.copy_source.enqueue(e.d, pair.bp.ids, std.mem.sliceAsBytes(ids_b), e.stream);
 }
 
 test "a pair rebases the index rings where a chunk at a time would, so a ring based at chunk 0 pairs from chunk 2" {
@@ -158,4 +183,27 @@ test "only ranks that exchange make the twin: TP=1 has no exchanges to hide" {
 test "a server with solo passes holds no twin: they take the pair's steps" {
     try std.testing.expect(!wanted(true, true, 2));
     try std.testing.expect(!wanted(true, true, 3));
+}
+
+test "GLM embedding: paired prefill checks both ID slices before either upload" {
+    const Fake = struct {
+        var calls: usize = 0;
+        fn hostAlloc(_: *?*anyopaque, _: usize, _: c_uint) callconv(.c) cuda.abi.Result {
+            calls += 1;
+            return cuda.abi.error_not_ready;
+        }
+    };
+    var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
+    d.api.cuMemHostAlloc = Fake.hostAlloc;
+    var pair: Pair = undefined;
+    pair.bp.ids = 0;
+    var bp: fw.Buffers = undefined;
+    bp.ids = 0;
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    const e = .{ .d = &d, .bp = &bp, .stream = stream, .c = @import("config.zig").Config{ .vocab = 128 } };
+    for ([_][2][2]i32{ .{ .{ 128, 0 }, .{ 0, 0 } }, .{ .{ 0, 0 }, .{ 128, 0 } }, .{ .{ -1, 0 }, .{ 0, 0 } }, .{ .{ 0, 0 }, .{ 0, -1 } } }) |ids| {
+        try std.testing.expectError(error.BadTokenId, uploadIds(&pair, &e, &ids[0], &ids[1]));
+        try std.testing.expectEqual(0, Fake.calls);
+    }
+    try std.testing.expectError(error.NotReady, uploadIds(&pair, &e, &.{ 127, 0 }, &.{ 127, 0 }));
 }

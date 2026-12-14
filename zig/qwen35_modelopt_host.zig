@@ -240,6 +240,7 @@ test "full mode: production mixed GDN dispatch makes two grouped launches" {
     e.kit = null;
     e.int8 = .{};
     e.affine.split = null;
+    e.affine.volta = null;
     e.affine.pdl = false;
     e.xs = 0;
     e.tables.ptr = 0;
@@ -317,9 +318,25 @@ test "ModelOpt partials: real reservations cover every 27B projection below the 
     var e: Engine = undefined;
     e.d = &d;
     e.stream = .{ .d = &d, .handle = null };
+    const Geometry = @import("src/families/qwen3_5/cuda_geometry.zig").Geometry;
+    const Slot = @import("src/families/qwen3_5/cuda_geometry.zig").Slot;
+    var geo: Geometry = .{ .hidden = 5120, .intermediate = 17408, .layers = 2, .vocab = 248320, .k_heads = 16, .v_heads = 48, .q_heads = 24, .kv_heads = 4, .eps = 1e-6, .tied = false, .context = 4096, .linear = @splat(false) };
+    geo.linear[0] = true;
     var layers: [2]@import("src/families/qwen3_5/cuda_engine.zig").Layer = undefined;
     e.layers = &layers;
     for ([_]cuda.qmmf.Mode{ .fp4, .fp8, .fp8g, .bf16 }) |mode| {
+        const kind: @import("src/families/qwen3_5/cuda_geometry.zig").Kind = switch (mode) {
+            .fp4 => .nvfp4,
+            .fp8 => .fp8,
+            .fp8g => .fp8c,
+            .bf16 => .bf16,
+            .mxfp8 => unreachable,
+        };
+        geo.kinds = .{ .modelopt = true, .head = kind };
+        for (0..geo.layers) |i| for (std.enums.values(Slot)) |slot| {
+            geo.kinds.proj[i][@backingInt(slot)] = kind;
+        };
+        e.g = geo;
         const head = projection(mode, 248320, 5120);
         const gate = projection(mode, 17408, 5120);
         const down = projection(mode, 5120, 17408);
@@ -359,6 +376,23 @@ test "ModelOpt partials: real reservations cover every 27B projection below the 
             };
         }
     }
+}
+
+test "EXLR8 preflight: the published 27B release counts its dense text files; it has no top-level shards" {
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const release = @import("qwen27_exlr8_release_layout.zig");
+    try release.write(tmp.dir, io);
+    // a config without quantization keys reads as BF16, as the release's must for the shifted norms it needs
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("src/families/qwen3_5/fixtures/lighton-ocr-4b.json") });
+    const dir = try pathOf(tmp);
+    defer t.allocator.free(dir);
+    const geo = try geometry.Geometry.read(t.allocator, io, dir);
+    try t.expect(geo.bf16 and geo.exlr8);
+    // the layer files and the vocabulary; the MTP head and the tower count apart
+    const text: u64 = release.layers * release.layer_bytes + release.vocab_bytes;
+    try t.expectEqual(@as(?u64, text), try @import("src/families/qwen3_5/cuda_bf16_bytes.zig").textWeightBytes(t.allocator, io, dir));
 }
 
 test {

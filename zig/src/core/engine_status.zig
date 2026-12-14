@@ -1,9 +1,15 @@
 //! Engine readiness and status values, read without entering a device context.
+const std = @import("std");
+
+/// Set by a host whose teardown kept GPU backing after an incomplete command buffer: the server exits without freeing.
+pub var retained_backing: std.atomic.Value(bool) = .init(false);
 
 /// Thread-safe backend readiness; no GPU context or blocking device work is allowed on HTTP threads.
 pub const HealthSource = struct {
     ctx: *anyopaque,
     read: *const fn (*anyopaque) bool,
+    reason: ?*const fn (*anyopaque) ?[]const u8 = null,
+    stop: ?*const fn (*anyopaque) ?[]const u8 = null,
 };
 
 /// A backend's SSD-expert cache counts, copied by its engine thread; read under a lane host's lock, never the arena.
@@ -22,6 +28,8 @@ pub const MemorySource = struct {
 
 pub const Status = struct {
     healthy: bool = true,
+    failure: ?[]const u8 = null,
+    stop: ?[]const u8 = null,
     /// Engine-thread publication; all retained states, including long-message interior cuts and spare storage.
     prompt_cache: ?PromptCache = null,
     /// The disk tier's copied snapshot (--learn-conversations): null when the host keeps none.
@@ -36,6 +44,7 @@ pub const Status = struct {
     /// Requests that gave a lane up to a later one; null when the engine does not count them.
     preemptions: ?u64 = null,
     warming: bool = false,
+    engine_stalls_total: ?u64 = null, // null when the lane sentinel is disabled
     /// Live streams written to the caller's buffer: tokens each holds.
     streams: usize = 0,
     /// Generated tokens held by live streams, excluding their prompts.
@@ -104,6 +113,7 @@ pub const Status = struct {
         evicted: u64 = 0,
         verified: u64 = 0,
         differed: u64 = 0,
+        waited: u64 = 0, // learned saves that waited for an earlier save's staging, a job slot or a same-name write
         failure_count: u64 = 0,
         last_error: []const u8 = "",
         admission_retry_at: u64 = 0,

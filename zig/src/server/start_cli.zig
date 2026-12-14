@@ -13,8 +13,9 @@ const chat = @import("chat_cli.zig");
 const Allocator = std.mem.Allocator;
 
 const windows = builtin.os.tag == .windows;
-const Child = if (windows) void else child.Child;
+const Child = child.Child;
 pub const usage = "usage: tensorfold start [--yes] [--check] [--startup-timeout SECONDS]\n";
+const first_reply_tokens: i64 = 256;
 
 /// Everything the command touches; tests supply a machine, registry, cache, child executables and inert effects.
 pub const Context = struct {
@@ -25,6 +26,7 @@ pub const Context = struct {
     err: *std.Io.Writer,
     input: *std.Io.Reader,
     interactive: bool,
+    output_tty: bool = false,
     /// The invoking low-level executable, or a test's deliberately different current executable.
     self_exe: ?[]const u8 = null,
     /// The native serving executable, explicitly injected by CUDA's production route.
@@ -36,10 +38,10 @@ pub const Context = struct {
     pull: ?Pull = null,
 };
 
-/// A pull effect for tests; its output goes through the same privacy sink as production pulls.
+/// A pull effect for tests; ordinary output goes to the privacy sink, while byte progress stays visible.
 pub const Pull = struct {
     ctx: *anyopaque,
-    run: *const fn (*anyopaque, []const u8) anyerror!u8,
+    run: *const fn (*anyopaque, []const u8, *std.Io.Writer, *registry.pull.Progress) anyerror!u8,
 };
 
 const Args = struct { yes: bool = false, check: bool = false, startup_timeout: ?f64 = null, help: bool = false };
@@ -110,6 +112,7 @@ fn mainWithServeExe(init: std.process.Init, argv: []const []const u8, serve_exe:
         .err = &err.interface,
         .input = &in.interface,
         .interactive = std.Io.File.stdin().isTty(io) catch false,
+        .output_tty = std.Io.File.stdout().isTty(io) catch false,
         .serve_exe = serve_exe,
         .signals = true,
     };
@@ -130,7 +133,7 @@ pub fn command(ctx: *const Context, argv: []const []const u8) !u8 {
         try ctx.out.flush();
         return 0;
     }
-    if (comptime windows) return fail(ctx, 2, "starting a server is not supported on Windows yet: use tensorfold serve MODEL in one console and tensorfold chat --url URL MODEL in another", .{}) else return run(ctx, args);
+    return run(ctx, args);
 }
 
 fn run(ctx: *const Context, args: Args) !u8 {
@@ -160,27 +163,27 @@ fn run(ctx: *const Context, args: Args) !u8 {
         if (try pull(ctx, choice.model) != 0) return fail(ctx, 1, "pull {s} failed; fix the reported error and run start again", .{choice.model});
         if (choice.drafter) |d| if (try pull(ctx, d) != 0) return fail(ctx, 1, "pull {s} failed; fix the reported error and run start again", .{d});
     }
-    if (comptime !windows) if (ctx.signals) stop.install();
-    defer if (comptime !windows) if (ctx.signals) stop.restore();
+    if (ctx.signals) stop.install();
+    defer if (ctx.signals) stop.restore();
     return serve(ctx, args, choice, caller_key);
 }
 
 fn pull(ctx: *const Context, spec: []const u8) !u8 {
     try say(ctx.out, "Pulling {s}", .{spec});
     var buffer: [4 << 10]u8 = undefined;
-    const discard: std.Io.Writer.Discarding = .init(&buffer);
-    const saved = ctx.out.*;
-    ctx.out.* = discard.writer;
-    defer ctx.out.* = saved;
-    if (ctx.pull) |p| return p.run(p.ctx, spec);
-    return registry.pull.run(ctx.a, ctx.io, ctx.out, ctx.err, ctx.environ, ctx.override, spec);
+    var discard: std.Io.Writer.Discarding = .init(&buffer);
+    var progress: registry.pull.Progress = .{ .writer = ctx.out, .tty = ctx.output_tty };
+    defer progress.finish();
+    if (ctx.pull) |p| return p.run(p.ctx, spec, &discard.writer, &progress);
+    return registry.pull.runManaged(ctx.a, ctx.io, &discard.writer, ctx.err, ctx.environ, ctx.override, spec, &progress);
 }
 
 fn serve(ctx: *const Context, args: Args, choice: registry.Choice, caller_key: ?[]const u8) !u8 {
     var problem: []const u8 = "";
     var tail: []const []const u8 = &.{};
     const serving_exe = ctx.serve_exe orelse if (ctx.self_exe) |current| try nativeSibling(ctx.a, current) else null;
-    var setup: child.Setup = .{ .a = ctx.a, .io = ctx.io, .environ = ctx.environ, .exe = serving_exe, .key = caller_key, .environment_key = if (args.check) null else ctx.environ.get("TENSORFOLD_API_KEY"), .log_dir = ctx.environ.get("TMPDIR") orelse "/tmp" };
+    const log_dir = if (comptime windows) ctx.environ.get("TEMP") orelse ctx.environ.get("TMP") orelse "." else ctx.environ.get("TMPDIR") orelse "/tmp";
+    var setup: child.Setup = .{ .a = ctx.a, .io = ctx.io, .environ = ctx.environ, .exe = serving_exe, .key = caller_key, .environment_key = if (args.check) null else ctx.environ.get("TENSORFOLD_API_KEY"), .log_dir = log_dir };
     var extra: std.ArrayList([]const u8) = .empty;
     try extra.appendSlice(ctx.a, &.{ "--name", std.fs.path.basename(choice.entry.repo) });
     if (choice.drafter_dir) |d| try extra.appendSlice(ctx.a, &.{ "--drafter", d });
@@ -214,11 +217,14 @@ fn firstReply(ctx: *const Context, own: *Child, credentials: turn.Credentials) !
     var problem: []const u8 = "";
     const url = try stream.endpoint(ctx.a, own.managed.base(), true, &problem) orelse return fail(ctx, 1, "{s}", .{problem});
     var h: history.History = .{ .a = ctx.a };
-    const request = try turn.body(ctx.a, .{ .model = own.served, .temperature = 0, .max_tokens = 32 }, &h, "Reply with a short confirmation that the server is ready.");
+    const request = try turn.body(ctx.a, .{ .model = own.served, .temperature = 0, .max_tokens = first_reply_tokens }, &h, "Reply with a short confirmation that the server is ready.");
     try say(ctx.out, "First reply:", .{});
-    switch (try turn.run(ctx.a, ctx.io, url, own.key, credentials, request, ctx.out, .{ .terminal = true }, false)) {
+    switch (try turn.runManagedStart(ctx.a, ctx.io, url, own.key, credentials, request, ctx.out, .{ .terminal = true }, false)) {
         .finished => |f| {
-            if (f.content.len == 0) return fail(ctx, 1, "first reply failed: the model returned no answer content", .{});
+            if (f.content.len == 0) {
+                if (f.cut and f.reasoned) return fail(ctx, 1, "first reply failed: the model only produced reasoning within {d} tokens; no answer content", .{first_reply_tokens});
+                return fail(ctx, 1, "first reply failed: the model returned no answer content", .{});
+            }
             return 0;
         },
         .stopped => return stop.exitCode(stop.requested() orelse .INT),
@@ -267,7 +273,7 @@ fn fail(ctx: *const Context, code: u8, comptime fmt: []const u8, args: anytype) 
     return code;
 }
 
-test "start CLI: Windows refusal compiles through the complete command context" {
+test "start CLI: Windows managed path compiles through model selection" {
     if (comptime !windows) return;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -276,7 +282,10 @@ test "start CLI: Windows refusal compiles through the complete command context" 
     var out: std.Io.Writer.Allocating = .init(a);
     var err: std.Io.Writer.Allocating = .init(a);
     var input: std.Io.Reader = .fixed("");
-    const ctx: Context = .{ .a = a, .io = std.testing.io, .environ = &env, .out = &out.writer, .err = &err.writer, .input = &input, .interactive = false };
-    try std.testing.expectEqual(@as(u8, 2), try command(&ctx, &.{}));
-    try std.testing.expect(std.mem.indexOf(u8, err.written(), "not supported on Windows") != null);
+    const entries = [_]registry.Entry{
+        .{ .title = "Fixture", .format = "4-bit", .repo = "Org/Model", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .download = 5 * machine.gib, .metal = true, .cuda = true, .m5 = .drafts, .recipe = "fixture" },
+    };
+    const ctx: Context = .{ .a = a, .io = std.testing.io, .environ = &env, .out = &out.writer, .err = &err.writer, .input = &input, .interactive = false, .given = .{ .backend = .cuda, .memory = 96 * machine.gib, .gpu_limit = machine.gib }, .registry = &entries };
+    try std.testing.expectEqual(@as(u8, 1), try run(&ctx, .{ .check = true }));
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "no catalog model that this machine can start automatically") != null);
 }

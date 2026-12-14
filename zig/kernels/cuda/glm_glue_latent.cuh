@@ -3,6 +3,7 @@
 
 #include "glm_pdl.cuh"
 
+#include "common/reduce.cuh"
 #include "glm_triton.cuh"
 
 using namespace glm_triton;
@@ -57,7 +58,7 @@ extern "C" __global__ void __launch_bounds__(128)
       float a = fmul(w[rep][1], o[1]);
       a = __fmaf_rn(w[rep][0], o[0], a);
       for (int j = 2; j < 8; ++j) a = __fmaf_rn(w[rep][j], o[j], a);
-      for (int s = 16; s > 0; s >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, s);
+      a = tf_common::warp_sum(a);
       if (lane == 0) smem[(nb + 2 * rep) * 2 + (warp & 1)] = a;
     }
     __syncthreads();
@@ -98,4 +99,17 @@ extern "C" __global__ void __launch_bounds__(512)
   const int d = threadIdx.x;
   __shared__ float red[16];
   tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + at * 512, scales + at, red);
+}
+
+// Same row on KV pages: page pt[at / 512] holds codes and scales `ps` bytes apart; rounding matches the window path.
+extern "C" __global__ void __launch_bounds__(512)
+    tf_glm_lat_write_fp8_paged(const __nv_bfloat16* lat, int64_t stride, unsigned char* cache, float* scales,
+                               const int* pos, const int* pt, int64_t ps) {
+  glm_pdl::enter();
+  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
+  const int64_t page = (int64_t)pt[at / 512] * ps, row = at % 512;
+  const int d = threadIdx.x;
+  __shared__ float red[16];
+  float* s = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(scales) + page) + row;
+  tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + page + row * 512, s, red);
 }

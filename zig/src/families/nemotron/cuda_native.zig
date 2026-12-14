@@ -42,16 +42,42 @@ pub const Options = struct {
     drafts: bool,
     segments: usize = 1,
     slide: bool = false,
+    slide_forget: bool = false,
     vision: ?vision.Limits = null,
     precision: ?@import("config.zig").Precision = null,
     mtp_drafts: ?u32 = null,
     mtp_confidence: ?f64 = null,
+    drafter: ?[]const u8 = null,
     rank: u32 = 0, // the launch's, resolved from --tp/--rank and TF_NEMOTRON_* (native/cuda_launch.zig)
     tp: u32 = 1,
     master: ?[]const u8 = null,
     master_port: u16 = 29551,
     launch_from: []const u8 = "",
 };
+
+pub fn usageEnabled(o: Options, bolt: bool, latent: usize) bool {
+    return @import("lanes").pocket_usage.enabled(o.slide, o.slide_forget) and !bolt and latent == 0;
+}
+pub fn setUsageEnabled(p: *anyopaque, enabled: bool) void {
+    const own: *Owned = @ptrCast(@alignCast(p));
+    own.lanes.usage_enabled = enabled;
+}
+
+/// Whether this family accepts a --drafter flag (cuda_drafted.zig).
+pub const takes_drafter = true;
+
+const drafter_open = @import("cuda_drafter_open.zig");
+pub const Opened = drafter_open.Opened;
+pub const openDrafter = drafter_open.openDrafter;
+pub const finishDrafterOpen = drafter_open.finishDrafterOpen;
+
+comptime {
+    // force full analysis of the drafter surface: lazy analysis skips uncalled paths,
+
+    // and a driver that never compiles would only die at first --drafter serve
+    _ = &drafter_open.openDrafter;
+    _ = &@import("cuda_lilicorr.zig").open;
+}
 pub const vision = @import("cuda_vision.zig");
 
 /// Thinking budgets the lone driver takes (cuda_lone.zig): above it, the stream goes to the lane core before its cut.
@@ -81,11 +107,14 @@ pub const Loaded = struct {
     vision: ?*vision.Vision = null, // --vision: the tower the server's image requests reach
     audio: ?*@import("cuda_audio.zig").Audio = null, // a Transcribe checkpoint's encoder the server's audio requests reach
     taps: []const u32 = &.{}, // the rows a recorder may ask `backend` for (empty: none)
+    pocket_usage: bool = false,
     host_snaps: bool = false, // a discrete card: prompt states go to pinned host memory when the cache does not fit
     /// The other streams' memory as one pool of KV pages (null: each allocates a window at its prefill).
     layout: ?kv.Layout = null,
     /// One kept snapshot's slot (its Mamba states).
     snap_bytes: usize,
+    /// The drafter kind when an external drafter is used, null otherwise.
+    draft_kind: ?[]const u8 = null,
 };
 
 pub fn benchmark(p: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
@@ -123,7 +152,7 @@ pub fn plainShared(arena: std.mem.Allocator, io: std.Io, dir: []const u8) !?[]co
     return core.shard_edit.plainShared(arena, io, dir);
 }
 
-const Owned = struct { gpa: std.mem.Allocator, e: *engine.Engine, head: ?*Head, lanes: Lanes, target: reuse.Target, carve: ?*cuda.Carveout, living: ?@import("cuda_sites.zig").Sites = null, taps: [1]u32 = undefined, pages: ?*pages_mod.Pages = null };
+pub const Owned = struct { gpa: std.mem.Allocator, e: *engine.Engine, head: ?*Head, lanes: Lanes, target: reuse.Target, carve: ?*cuda.Carveout, living: ?@import("cuda_sites.zig").Sites = null, taps: [1]u32 = undefined, pages: ?*pages_mod.Pages = null };
 
 /// Own-sequence graphs support both draw modes; drafting also captures the head.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
@@ -159,17 +188,21 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .e = e, .head = head, .lanes = try Lanes.init(gpa, e, head), .target = .{ .e = e, .head = head }, .carve = carve };
     errdefer own.lanes.deinit();
-    own.lanes.copy_drafts = o.drafts and !e.c.salm; // a copied <|audio|> has no audio row
+    own.lanes.copy_drafts = o.drafts and !e.c.salm and o.drafter == null; // a copied <|audio|> has no audio row
+    own.lanes.usage_enabled = usageEnabled(o, e.c.bolt, e.c.latent);
     own.lanes.mtp_drafts = o.mtp_drafts;
     own.lanes.mtp_confidence = o.mtp_confidence;
     own.living = try slide.loadLiving(gpa, io, e, dir); // before the lanes' costs are measured: they decode through it
     errdefer if (own.living) |*s| s.deinit();
     try own.lanes.measure(io, dir);
     own.taps = .{engine.finalTap(e.c)};
+    var facts = own.lanes.facts();
+    facts.draft_kv = if (head) |h| .{ .bytes = 2 * h.kvBytes(), .dtype = .bf16 } else null;
     return .{
         .backend = own.lanes.backend(),
-        .facts = own.lanes.facts(),
-        .rows = own.lanes.facts().exact_width,
+        .pocket_usage = own.lanes.usage_enabled,
+        .facts = facts,
+        .rows = facts.exact_width,
         .stream_bytes = e.seqBytes(),
         .ctx = own,
         .deinit = release,
@@ -183,6 +216,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .host_snaps = e.k.discrete, // a card with its own memory may keep prompt states in the host's (GB10 shares one)
         .layout = if (o.slide or e.k.triton != null or paging() == .off) null else pages_mod.layout(e), // our glue pages; the learner reads windows
         .snap_bytes = reuse.mambaBytes(e.c),
+        .draft_kind = if (o.drafter != null) "LiLiCorr" else null,
     };
 }
 
@@ -208,6 +242,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NemotronServedWithoutVision => "image inputs need the server started with --vision",
         error.PrecisionNotBuilt => "--precision checkpoint: NVIDIA's FP4 and FP8 math is built for Nemotron 3.5 Super VL's NVFP4 checkpoint so far; serve this one with --precision full",
         error.DraftsPastWindow => std.fmt.comptimePrint("--mtp-drafts: this checkpoint verifies windows of {d} rows, so a round drafts {d} at most; serve it with --mtp-drafts {d} or fewer", .{ narrow, narrow - 1, narrow - 1 }),
+        error.DrafterBusy => "the external drafter drafts one request at a time and another request is live (drafted or not): retry once it ends, or serve this one with --no-drafts",
+        error.DraftTopkGeometry => "the draft config's lilicorr_candidate_topk exceeds the correlator's fixed geometry: it scores at most 8 candidates per slot, and zero keeps none; serve this checkpoint with a candidate_topk of 1 to 8",
         error.CheckpointMathNeedsBlackwell => "--precision checkpoint: NVIDIA's FP4 math runs on Blackwell (compute capability 12.x); serve with --precision full",
         error.RendezvousDisagree => "NCCL_COMM_ID differs from --master:--master-port: give one of them, or equal values",
         error.MasterTooLong => "--master: too long for NCCL's root address (host:port in 320 bytes); give rank 0's address",
@@ -226,19 +262,13 @@ fn release(p: *anyopaque) void {
     own.gpa.destroy(own);
 }
 
-/// TF_CUDA_CARVEOUT=1: the display carveout KV planes go to first (cuda/carveout.zig); null when it is off.
+/// TF_CUDA_CARVEOUT=1 from the card or a lending daemon: the display carveout holds the KV planes first; null off.
 fn openCarveout(gpa: std.mem.Allocator, ctx: *const cuda.Context) !?*cuda.Carveout {
-    const bytes = (try cuda.carveout.requested(false, env("TF_CUDA_CARVEOUT"), env("TF_CUDA_CARVEOUT_MIB"))) orelse return null;
-    const raw_card = (@import("sys").environment.Process{}).get("TF_DRM_CARD") orelse cuda.carveout.default_card;
-    const card = try gpa.dupeSentinel(u8, raw_card, 0);
-    defer gpa.free(card);
+    const want = (try cuda.carveout.requested(.read(false, platform.environment.Process{}))) orelse return null;
     const c = try gpa.create(cuda.Carveout);
     errdefer gpa.destroy(c);
-    c.* = cuda.Carveout.open(ctx.d, card, bytes) catch |err| {
-        std.log.err("display carveout of {d} MiB from {s}: {t} (needs nvidia_drm modeset=1, the card's device node and no display in use)", .{ bytes >> 20, card, err });
-        return err;
-    };
-    std.log.info("display carveout: {d} MiB from {s}; KV planes go there first", .{ bytes >> 20, card });
+    c.* = try cuda.Carveout.from(ctx.d, want);
+    std.log.info("display carveout: {d} MiB, {s}; KV planes go there first", .{ c.bytes() >> 20, c.how() });
     return c;
 }
 
@@ -286,4 +316,13 @@ fn env(name: [:0]const u8) ?[]const u8 {
 /// The tensors this family loads; the early check uses the same vision switch as open().
 pub fn tensorWeightBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, vision_on: bool) !u64 {
     return @import("core").checkpoint_weights.count(a, io, dir, vision_on);
+}
+
+test "pocket usage: final learner capability controls native capture" {
+    var own: Owned = undefined;
+    own.lanes.usage_enabled = true;
+    setUsageEnabled(&own, false);
+    try std.testing.expect(!own.lanes.usage_enabled);
+    setUsageEnabled(&own, true);
+    try std.testing.expect(own.lanes.usage_enabled);
 }

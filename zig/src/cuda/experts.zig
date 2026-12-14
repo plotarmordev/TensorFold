@@ -7,7 +7,6 @@ const kernels = @import("kernels.zig");
 const grouped = @import("grouped.zig");
 const driver = @import("driver.zig");
 const ggml = @import("ggml.zig");
-const mx = @import("experts_mx.zig");
 const prompt_layout = @import("experts_prompt_layout.zig");
 
 const Driver = driver.Driver;
@@ -17,32 +16,33 @@ const Stream = stream_.Stream;
 const Plan = grouped.Plan;
 const Affine3Experts = @import("experts3.zig").Affine3Experts;
 pub const Bf16Experts = @import("experts_bf16.zig").Bf16Experts;
+pub const Mxfp4Experts = @import("experts_mxfp4.zig").Mxfp4Experts;
 
-pub const Format = enum { affine4, affine3, fp8g, nvfp4, nvfp4_csf0, exl3, iq2xxs, bf16, mxfp8 };
+pub const Format = enum { affine4, affine3, fp8g, nvfp4, nvfp4_csf0, exl3, iq2xxs, bf16, mxfp4 };
 
 /// One layer's experts on the device as each format's make() lays them out; a family stacks its shared ones last.
 pub const Layer = struct {
     format: Format,
     exl3: ?@import("exl3_experts.zig").Layer = null,
     up: u64, // affine4 [E][NI/32][D/64][288] int32; fp8g [E][NI/32][D/32][2][32][2][4]; nvfp4 [E][NI/32][D/32][2][144]; nvfp4_csf0 [E][NI/32] blocks (experts32.zig); iq2xxs [E][NI/16][D/256][1056] bytes (ggml.zig); bf16 [E][NI/32][D/32][4][32] uint4
+    // mxfp4's up: [E][2][NI][D/2] (gate, then up) and down: [E][D][NI/2] E2M1 bytes as stored.
     down: u64, // affine4 [E][D/32][NI/64][288]; fp8g [E][D/32][NI/32][1][32][2][4]; nvfp4 [E][D/32][NI/32][1][144]; nvfp4_csf0 [E][D/32] blocks; iq2xxs [E][D/16][NI/256][1056]; bf16 [E][D/32][NI/32][4][32]
-    up_scale: u64 = 0, // fp8g [E][2][NI/128][D/128] fp32; nvfp4 [E][2] global scales; affine4's are in the blocks
-    down_scale: u64 = 0, // fp8g [E][1][D/128][NI/128]; nvfp4 [E][1]
+    up_scale: u64 = 0, // fp8g [E][2][NI/128][D/128] fp32; nvfp4 [E][2]; mxfp4 [E][2][NI][D/32] E8M0; affine4: in blocks
+    down_scale: u64 = 0, // fp8g [E][1][D/128][NI/128]; nvfp4 [E][1]; mxfp4 [E][D][NI/32] E8M0
     width: usize, // NI
     dims: usize, // D
     experts: usize,
     limit: f32 = 0.0, // fp8g, nvfp4: the SwiGLU clamp, 0 for none
+    situ: [2]f32 = .{ 0, 0 }, // mxfp4: up's SiTU beta and linear beta (ERNIE 5.5's 4 and 25); 0: no up
     after: bool = false, // exl3: clamp silu's output (min(silu(g), L): Ling), not its input (silu(min(g, L))); others refuse it
     relu2: bool = false, // nvfp4: up is one projection under relu^2 (Nemotron), not SwiGLU's gate and up; iq2xxs: always
     swiglu: bool = false, // affine4: up is gate and up interleaved per group ([E][NI/32][D/64][2][288]) under SwiGLU
-    caps: [2]f32 = .{ 0, 0 }, // nvfp4, mxfp8: Inkling's soft-capped SwiGLU (gate cap, up cap); 0, 0 for none
-    round_caps: bool = false, // with caps: gate and up sums rounded to bf16 before the soft cap (an A/B switch)
     shared: i32 = -1, // affine3: the expert whose tables are 4-bit (a SwiGLU pair at shared_up, down at shared_down)
     shared_up: u64 = 0,
     shared_down: u64 = 0,
 };
 
-/// A call's epilogue: up with its format's activation (affine4 relu^2, else SwiGLU), down to fp32 or to bf16 sums.
+/// A call's epilogue: up with its format's activation (affine4 relu^2, mxfp4 SiTU, else SwiGLU), down to fp32 or bf16.
 pub const Epi = enum { up, down_f32, down_bf16 };
 
 /// The rows in: bf16 `x` rows `stride` apart; `up` reads token rows (`slots` pairs a row), down reads pair rows.
@@ -58,12 +58,11 @@ pub const Grouped = struct {
     nvfp4_csf0: ?*const @import("experts32.zig").Nvfp4b32Experts = null,
     iq2xxs: ?*const Iq2xxsExperts = null,
     bf16: ?*const Bf16Experts = null,
-    mxfp8: ?*const mx.Mxfp8Experts = null,
+    mxfp4: ?*const Mxfp4Experts = null,
 
     /// Decode rows: `items` bounds the plan, `pairs` its picks; `tile` 16 or 64 (EXL3 only); `skip` an expert or -1.
     pub fn decode(g: Grouped, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, pairs: usize, tile: usize, skip: i32) !void {
         if (l.after and l.format != .exl3) return error.OptionNotBuilt; // the clamp-after order is built for EXL3 only
-        try mx.capsBuilt(l);
         switch (l.format) {
             .exl3 => return (g.exl3 orelse return error.FormatNotLoaded).run(s, epi, in, l, p, out, items, pairs, tile, skip),
             .affine4 => {
@@ -86,14 +85,13 @@ pub const Grouped = struct {
             .nvfp4_csf0 => return (g.nvfp4_csf0 orelse return error.FormatNotLoaded).run(s, epi, in, l, p, out, items, skip),
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, false, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
-            .mxfp8 => return (g.mxfp8 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
+            .mxfp4 => return (g.mxfp4 orelse return error.FormatNotLoaded).run(s, false, epi, in, l, p, out, items, skip),
         }
     }
 
     /// Prompt rows: `items` bounds the plan, `pairs` its picks; `tile` 16 or 64 (EXL3 only); `skip` an expert or -1.
     pub fn prompt(g: Grouped, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, pairs: usize, tile: usize, skip: i32) !void {
         if (l.after and l.format != .exl3) return error.OptionNotBuilt; // the clamp-after order is built for EXL3 only
-        try mx.capsBuilt(l);
         switch (l.format) {
             .exl3 => return (g.exl3 orelse return error.FormatNotLoaded).run(s, epi, in, l, p, out, items, pairs, tile, skip),
             .affine4 => {
@@ -116,7 +114,7 @@ pub const Grouped = struct {
             .nvfp4_csf0 => return (g.nvfp4_csf0 orelse return error.FormatNotLoaded).runPrompt(s, epi, in, l, p, out, items, skip),
             .iq2xxs => return iq2Run(g.iq2xxs orelse return error.FormatNotLoaded, s, true, epi, in, l, p, out, items, skip),
             .bf16 => return (g.bf16 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
-            .mxfp8 => return (g.mxfp8 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
+            .mxfp4 => return (g.mxfp4 orelse return error.FormatNotLoaded).run(s, true, epi, in, l, p, out, items, skip),
         }
     }
 };
@@ -124,7 +122,7 @@ pub const Grouped = struct {
 /// Pairs a prompt item holds, per format (the Python engines' prompt tiles).
 pub fn promptTile(f: Format) usize {
     return switch (f) {
-        .affine4, .affine3, .fp8g, .nvfp4, .nvfp4_csf0, .exl3, .iq2xxs, .bf16, .mxfp8 => 64,
+        .affine4, .affine3, .fp8g, .nvfp4, .nvfp4_csf0, .exl3, .iq2xxs, .bf16, .mxfp4 => 64,
     };
 }
 
@@ -347,7 +345,7 @@ pub const Fp8Experts = struct {
     }
 };
 
-/// NVFP4 experts (nvfp4_experts.cu): decode rows 16 pairs at a time; prompt rows staged, 64 pairs a CTA.
+/// NVFP4 experts (nvfp4_experts.cu): 16-pair decode rows; 64-pair or optional 128-pair prompt CTAs.
 pub const Nvfp4Experts = struct {
     mod: Module,
     fns: [7]Function, // by Epi, then relu^2 up, then experts_waves.zig's
@@ -355,9 +353,8 @@ pub const Nvfp4Experts = struct {
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
-    softcap: mx.Softcap = .{}, // Inkling's soft-capped SwiGLU gate-up, decode and prompt (experts_mx.zig)
-    warps: usize = 4,
-
+    fact128_fns: [2]Function, // optional WM=2 twins with unchanged per-row FACT arithmetic
+    warps: usize, // resident decode warp count
     pub const cols = 32; // output columns a block
     pub const words = 144; // int32 a (32 columns, 32 inputs) block: 128 code words, then 16 of e4m3 scales
 
@@ -369,28 +366,27 @@ pub const Nvfp4Experts = struct {
         pub const prompt = [3][:0]const u8{ "tf_nvfp4_prompt_relu2", "tf_nvfp4_prompt_swiglu", "tf_nvfp4_prompt_down" };
         pub const fact = [2][:0]const u8{ "tf_nvfp4_fact_swiglu", "tf_nvfp4_fact_down_f32" };
         pub const pair_prompt = [2][:0]const u8{ "tf_nvfp4_pair_prompt_swiglu", "tf_nvfp4_pair_prompt_down" };
+        pub const fact128 = @import("experts_fact128.zig").symbols;
     };
 
-    /// The fact entries' warps a CTA (32-column blocks): SwiGLU gate-up, fp32 down; their parts, 2 and 1.
+    /// The fact entries' WN warps a CTA (32-column blocks): SwiGLU gate-up, fp32 down; their parts, 2 and 1.
     pub const fact_wn = [2]usize{ 4, 8 };
+    pub const fact128_wn = @import("experts_fact128.zig").wn;
 
     /// The prompt entries' warps (32-column blocks) a CTA: relu^2 up, SwiGLU gate-up, down (GB10's fastest tiles).
     pub const prompt_wn = [3]usize{ 8, 4, 8 };
     pub const pair_prompt_wn = [2]usize{ 4, 8 };
 
-    pub fn promptSmem(parts: usize, wn: usize) u32 {
-        return prompt_layout.promptSmem(parts, wn);
-    }
+    /// Prompt4<M, 4, WM, WN>'s dynamic shared bytes from the common 64/128-row staging layout.
+    pub const promptSmem = prompt_layout.promptSmem;
 
     pub fn decodeWarps(value: ?[]const u8) !usize {
-        const v = value orelse return 4;
-        if (std.mem.eql(u8, v, "1")) return 1;
-        if (std.mem.eql(u8, v, "4")) return 4;
-        return error.BadExpertWarps;
+        const selected = @import("sys").environment.parse("TF_NVFP4_DECODE_WARPS", value) catch return error.BadExpertWarps;
+        return if (selected) |index| @as(usize, if (index == 0) 1 else 4) else 4;
     }
 
     pub fn load(d: *const Driver, sms: usize) !Nvfp4Experts {
-        const value = if (std.c.getenv("TF_NVFP4_DECODE_WARPS")) |v| std.mem.span(v) else null;
+        const value = @import("sys").environment.rawText("TF_NVFP4_DECODE_WARPS");
         return loadWarps(d, sms, try decodeWarps(value));
     }
 
@@ -400,7 +396,7 @@ pub const Nvfp4Experts = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.nvfp4_experts);
         errdefer mod.unload();
-        var e: Nvfp4Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .prompt_fns = undefined, .pair_fns = undefined, .fact_fns = undefined, .warps = warps };
+        var e: Nvfp4Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .prompt_fns = undefined, .pair_fns = undefined, .fact_fns = undefined, .fact128_fns = undefined, .warps = warps };
         for ([_][:0]const u8{ symbols.gate_up, symbols.down_f32, symbols.down_bf16, symbols.up_relu2 } ++ @import("experts_waves.zig").symbols, 0..) |name, i| {
             var narrow: [256]u8 = undefined;
             const selected = if (warps == 1) blk: {
@@ -425,7 +421,7 @@ pub const Nvfp4Experts = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
         }
-        e.softcap = try mx.Softcap.resolve(mod, sms);
+        try @import("experts_fact128.zig").load(&mod, &e);
         return e;
     }
 
@@ -435,7 +431,6 @@ pub const Nvfp4Experts = struct {
 
     /// One call of nvfp4/experts.py's _run on a plan of at most `items` items.
     pub fn run(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
-        if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, false, in, l, p, out, items, skip);
         const gate = epi == .up;
         const kg = (if (gate) l.dims else l.width) / 32;
         const nb = (if (gate) l.width else l.dims) / cols;
@@ -460,7 +455,6 @@ pub const Nvfp4Experts = struct {
     /// Prompt rows on a plan of at most `items` items of 64 pairs: up (relu^2 or SwiGLU by the layer), bf16 sums down.
     pub fn runPrompt(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
         if (epi == .down_f32) return error.EpilogueNotBuilt;
-        if (epi == .up and l.caps[0] != 0) return e.softcap.run(s, true, in, l, p, out, items, skip);
         const gate = epi == .up;
         const parts: usize = if (gate and !l.relu2) 2 else 1;
         const nb = (if (gate) l.width else l.dims) / cols;
@@ -482,8 +476,10 @@ pub const Nvfp4Experts = struct {
         try launch_.launch(e.prompt_fns[fi], cfg, s, &a);
     }
 
-    /// The decode form's sums on the prompt tiles (experts_fact.zig).
+    /// The decode form's sums on the prompt tiles (experts_fact.zig); FACT128 is the opt-in WM=2 twin.
     pub const runFact = @import("experts_fact.zig").runFact;
+    pub const runFact128 = @import("experts_fact.zig").runFact128;
+    pub const factShape = @import("experts_fact.zig").shape;
 
     /// Bytes of `count` experts' blocks for n outputs from k inputs: [E][n/32][k/32][parts][144] int32.
     pub fn bytes(count: usize, n: usize, k: usize, parts: usize) usize {
@@ -533,6 +529,70 @@ pub const Nvfp4Experts = struct {
     }
 };
 
+test "a packed nvfp4 block puts each nibble and scale where nvfp4/experts.py's _pack does" {
+    const gpa = std.testing.allocator;
+    const n = 64;
+    const k = 64;
+    const codes = try gpa.alloc(u8, n * k / 2);
+    defer gpa.free(codes);
+    for (codes, 0..) |*c, i| c.* = @truncate(i * 29 + 3);
+    var scales: [n * k / 16]u8 = undefined;
+    for (&scales, 0..) |*c, i| c.* = @truncate(i * 7 + 1);
+    var out: [n / 32 * (k / 32) * Nvfp4Experts.words]u32 = undefined;
+    Nvfp4Experts.packOne(&out, codes, &scales, n, k);
+    const words = Nvfp4Experts.words;
+    // block (cb 1, g 1), lane gq 3, t 2, tile j 1: row 32 + 8 + 3 = 43; input 32 + 16 + 8 + 3 (h 1, q 3) -> slot 7
+    const w = out[(1 * 2 + 1) * words + (3 * 4 + 2) * 4 + 1];
+    try std.testing.expectEqual(@as(u32, codes[43 * 32 + 59 / 2] >> 4), (w >> Nvfp4Experts.slot(1, 3)) & 0xF);
+    // its scale byte (t 2, h 1, j 1, c 0): row 32 + 8 + 4 = 44, k16 group 3
+    const sc = std.mem.sliceAsBytes(out[(1 * 2 + 1) * words + 128 ..][0..16]);
+    try std.testing.expectEqual(scales[44 * 4 + 3], sc[((2 * 2 + 1) * 4 + 1) * 2]);
+}
+
+test "packGateUp stacks packOne's gate and up blocks per (column block, k32 group)" {
+    const n = 64;
+    const k = 64;
+    const words = Nvfp4Experts.words;
+    var codes: [2][n * k / 2]u8 = undefined;
+    var scales: [2][n * k / 16]u8 = undefined;
+    for (0..2) |m| {
+        for (&codes[m], 0..) |*c, i| c.* = @truncate(i * 29 + 3 + m * 101);
+        for (&scales[m], 0..) |*c, i| c.* = @truncate(i * 7 + 1 + m * 13);
+    }
+    var one: [2][n / 32 * (k / 32) * words]u32 = undefined;
+    for (0..2) |m| Nvfp4Experts.packOne(&one[m], &codes[m], &scales[m], n, k);
+    var both: [2 * one[0].len]u32 = undefined;
+    Nvfp4Experts.packGateUp(&both, .{ &codes[0], &scales[0] }, .{ &codes[1], &scales[1] }, n, k);
+    for (0..one[0].len / words) |b| for (0..2) |m| {
+        try std.testing.expectEqualSlices(u32, one[m][b * words ..][0..words], both[(2 * b + m) * words ..][0..words]);
+    };
+}
+
+test "nvfp4 rows of either kind are refused when the format is not loaded" {
+    const g: Grouped = .{};
+    const l: Layer = .{ .format = .nvfp4, .up = 0, .down = 0, .width = 64, .dims = 64, .experts = 2, .relu2 = true };
+    const s: Stream = undefined; // never reached: the refusal comes first
+    const p: Plan = .{ .members = 0, .items = 0, .counts = 0, .rank = 0, .hist = 0 };
+    try std.testing.expectError(error.FormatNotLoaded, g.prompt(s, .up, .{ .x = 0, .stride = 64 }, l, p, 0, 1, 1, 64, -1));
+    try std.testing.expectError(error.FormatNotLoaded, g.decode(s, .down_bf16, .{ .x = 0, .stride = 64 }, l, p, 0, 1, 1, 16, -1));
+    try std.testing.expectEqual(@as(usize, 2 * 2 * 3 * 144 * 4), Nvfp4Experts.bytes(2, 64, 96, 1));
+}
+
+test "a packed fp8 expert puts each word where fp8/experts.py's pack does" {
+    const gpa = std.testing.allocator;
+    const n = 128;
+    const k = 128;
+    const w = try gpa.alloc(u8, n * k);
+    defer gpa.free(w);
+    for (w, 0..) |*b, i| b.* = @truncate(i * 31 + 7);
+    const out = try gpa.alloc(u32, n * k / 4);
+    defer gpa.free(out);
+    Fp8Experts.packOne(out, w, n, k);
+    // (cb 1, g 2, gq 5, t 3, h 1, j 2): row 32 + 16 + 5 = 53, word 2 * 8 + 4 + 3 = 23
+    const idx = (((((1 * 4 + 2) * 8 + 5) * 4 + 3) * 2 + 1) * 4) + 2;
+    const words = std.mem.bytesAsSlice(u32, @as([]align(1) const u8, w));
+    try std.testing.expectEqual(words[53 * (k / 4) + 23], out[idx]);
+}
 
 test {
     _ = @import("experts_host_test.zig"); // Grouped's refusals before any launch

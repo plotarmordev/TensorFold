@@ -3,6 +3,7 @@ const std = @import("std");
 const log = @import("log.zig");
 const graph_cache = @import("cuda").graph_cache;
 const nccl = @import("cuda").nccl;
+const auth = @import("sys").rank_auth;
 
 pub const Backend = enum {
     /// NCCL for everything (the default).
@@ -18,6 +19,9 @@ pub const Fallback = enum { nccl, @"error" };
 
 pub const Error = error{BadSetting};
 
+/// Where mailbox inboxes live (TF_TP_INBOX): host pinned region, IPC device memory, or auto with fallback.
+pub const Inbox = enum { host, device, auto };
+
 /// RoCE's per-write cap (roce_guard.max_write): on the roce backend a slot past it fails boot, never clamped.
 pub const max_rdma_write: usize = @import("roce_guard.zig").max_write;
 
@@ -29,6 +33,8 @@ pub const Config = struct {
     rank: u32 = 0,
     /// Rank 0's address as the other ranks reach it.
     master: []const u8 = "localhost",
+    /// Where rank 0 listens (TF_TP_LISTEN); null: `master`, the link's address, never every interface unasked.
+    listen: ?[]const u8 = null,
     /// The rendezvous port (TF_TP_PORT); the link listens on `link_port`.
     port: u16 = 29500,
     /// Rank 0 listens here: TF_TP_PLAN_PORT, else `port` + 7.
@@ -39,10 +45,18 @@ pub const Config = struct {
     device: u32 = 0,
     backend: Backend = .nccl,
     mailbox_max_bytes: usize = 256 * 1024,
+    /// Most ranks `Session.open` gives the mailbox (2..mailbox.max_world); larger worlds use NCCL.
+    mailbox_ranks: u32 = 2,
     /// TF_TP_ROCE_CHUNKED_KB: `allGatherV` strides up to this go RoCE in ops of at most a slot (0: off).
     roce_chunked_bytes: usize = 0,
     /// A mailbox wait for the peer gives up after this long and poisons the transport (fail-stop).
     mailbox_timeout_ns: u64 = 120 * std.time.ns_per_s,
+    /// TF_TP_INBOX (Inbox): host keeps every existing family's region.
+    mailbox_inbox: Inbox = .host,
+    /// TF_TP_MAILBOX_LL_KB: two-rank calls up to this many bytes per rank use the LL kernel (0: off).
+    mailbox_ll_bytes: usize = 0,
+    /// TF_TP_MAILBOX_CE_KB: two-rank calls >= this size/rank use copy-engine (0 or > slot disables CE).
+    mailbox_ce_bytes: usize = 1024 * 1024,
     failfast: bool = true,
     /// After a failure: time for the HTTP threads to answer before exit 70.
     grace_ns: u64 = std.time.ns_per_s,
@@ -76,6 +90,8 @@ pub const Config = struct {
     graph_cache: ?graph_cache.Settings = null,
     /// TF_GRAPH_CACHE as read (`Cache.init` applies the same value); only its effect on `graph_cache` is compared.
     graph_cache_env: ?[]const u8 = null,
+    /// TF_RANK_SECRET_FILE's key, proven on every bootstrap connection; none meets ranks on this host only.
+    secret: auth.Secret = .none,
 
     /// Reads every setting from `get` (the environment in `fromEnv`); unset names keep the defaults.
     pub fn parse(get: *const fn ([]const u8) ?[]const u8) Error!Config {
@@ -98,6 +114,7 @@ pub const Config = struct {
             c.rank = try int(u32, get, "TF_TP_RANK", c.rank, 0, c.world - 1);
         }
         if (get("TF_TP_MASTER")) |m| c.master = m;
+        if (get("TF_TP_LISTEN")) |l| c.listen = l;
         c.port = try int(u16, get, "TF_TP_PORT", c.port, 1, 65535 - 8);
         c.link_port = try int(u16, get, "TF_TP_PLAN_PORT", c.port + 7, 1, 65535);
         c.connect_timeout_ns = try seconds(get, "TF_TP_PLAN_TIMEOUT", 300, 0.1, 86400);
@@ -114,6 +131,12 @@ pub const Config = struct {
         }
         c.roce_chunked_bytes = 1024 * try int(usize, get, "TF_TP_ROCE_CHUNKED_KB", 0, 0, 64 * 1024);
         c.mailbox_timeout_ns = try seconds(get, "TF_TP_MAILBOX_TIMEOUT_S", 120, 0.001, 86400);
+        if (get("TF_TP_INBOX")) |v| c.mailbox_inbox = std.meta.stringToEnum(Inbox, std.mem.trim(u8, v, " ")) orelse {
+            log.warn("TF_TP_INBOX={s}: expected host, device or auto", .{v});
+            return error.BadSetting;
+        };
+        c.mailbox_ll_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_LL_KB", 0, 0, 1024);
+        c.mailbox_ce_bytes = 1024 * try int(usize, get, "TF_TP_MAILBOX_CE_KB", 1024, 0, 1 << 20);
         if (get("TF_TP_FAILFAST")) |v| c.failfast = !(std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off"));
         c.grace_ns = try seconds(get, "TF_TP_FAILFAST_GRACE_S", 1.0, 0, 60);
         c.report_ns = try seconds(get, "TF_TP_PEER_MEM_S", 0.5, 0.01, 60);
@@ -166,6 +189,14 @@ pub const Config = struct {
             }
         }
         c.graph_cache_env = get("TF_GRAPH_CACHE");
+        const secret_path = @import("sys").environment.path("TF_RANK_SECRET_FILE", get("TF_RANK_SECRET_FILE")) catch {
+            log.warn("{s}: expected a key-file path without control characters", .{auth.env_name});
+            return error.BadSetting;
+        };
+        if (secret_path) |path| c.secret = keyFile(path) catch |e| {
+            log.warn("{s}: {s}", .{ auth.env_name, auth.explain(e) orelse @errorName(e) });
+            return error.BadSetting;
+        };
         return c;
     }
 
@@ -189,6 +220,10 @@ pub const Config = struct {
         h.update(std.mem.asBytes(&c.world));
         h.update(std.mem.asBytes(&c.backend));
         h.update(std.mem.asBytes(&c.mailbox_max_bytes));
+        if (c.mailbox_ranks != 2) {
+            h.update("mailbox-ranks");
+            h.update(std.mem.asBytes(&c.mailbox_ranks));
+        }
         h.update(std.mem.asBytes(&c.roce_chunked_bytes));
         h.update(std.mem.asBytes(&c.failfast));
         h.update(std.mem.asBytes(&c.roce_wire));
@@ -213,14 +248,21 @@ pub const Config = struct {
     }
 };
 
+fn keyFile(path: []const u8) auth.key.Error!auth.Secret {
+    var buf: [4096]u8 = undefined;
+    if (path.len >= buf.len) return error.SecretUnreadable;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return auth.Secret.fromFile(buf[0..path.len :0]);
+}
+
 fn envGet(name: []const u8) ?[]const u8 {
     var buf: [64]u8 = undefined;
     if (name.len >= buf.len) return null;
     @memcpy(buf[0..name.len], name);
     buf[name.len] = 0;
-    const v = std.c.getenv(buf[0..name.len :0]) orelse return null;
-    const s = std.mem.span(v);
-    return if (s.len == 0) null else s;
+    const v = (@import("sys").environment.Process{}).get(buf[0..name.len :0]) orelse return null;
+    return if (v.len == 0) null else v;
 }
 
 fn int(comptime T: type, get: *const fn ([]const u8) ?[]const u8, name: []const u8, default: T, lo: T, hi: T) Error!T {
@@ -264,6 +306,13 @@ test "defaults: the plan link 7 ports past the rendezvous, NCCL, fail-fast on" {
     try std.testing.expectEqual(Backend.nccl, c.backend);
     try std.testing.expectEqual(std.time.ns_per_s, c.grace_ns);
     try std.testing.expectEqual(std.time.ns_per_s / 2, c.report_ns);
+}
+
+test "rank 0 listens on the link's address (TF_TP_MASTER) unless TF_TP_LISTEN names another" {
+    Fake.pairs = &.{.{ "TF_TP_MASTER", "192.0.2.7" }};
+    try std.testing.expect((try Config.parse(&Fake.get)).listen == null);
+    Fake.pairs = &.{ .{ "TF_TP_MASTER", "192.0.2.7" }, .{ "TF_TP_LISTEN", "0.0.0.0" } };
+    try std.testing.expectEqualStrings("0.0.0.0", (try Config.parse(&Fake.get)).listen.?);
 }
 
 test "TF_NCCL_LIB follows the loader's rule: a path is kept, blank keeps libnccl.so.2, a control byte is refused" {
@@ -412,4 +461,29 @@ test "the link label: quotes, backslashes and control bytes become ?, and a cut 
     try std.testing.expectEqualStrings("cable ?2?", (try Config.parse(&Fake.get)).linkLabel(&wide));
     Fake.pairs = &.{};
     try std.testing.expectEqualStrings("unnamed link (set TF_TP_LINK)", (try Config.parse(&Fake.get)).linkLabel(&wide));
+}
+
+test "rank secret settings: unset and blank select no secret" {
+    defer Fake.pairs = &.{};
+    for ([_][]const [2][]const u8{ &.{}, &.{.{ "TF_RANK_SECRET_FILE", "" }}, &.{.{ "TF_RANK_SECRET_FILE", " \t" }} }) |pairs| {
+        Fake.pairs = pairs;
+        try std.testing.expect(!(try Config.parse(&Fake.get)).secret.keyed);
+    }
+}
+
+test "rank secret settings: validate control bytes before reading an existing key file" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "rank\nkey", .{ .permissions = .fromMode(0o600) });
+    file.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rank\nkey", .data = "a fictional group key of32 bytes!!" });
+    const path = try tmp.dir.realPathFileAlloc(io, "rank\nkey", a);
+    Fake.pairs = &.{.{ "TF_RANK_SECRET_FILE", path }};
+    defer Fake.pairs = &.{};
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
 }

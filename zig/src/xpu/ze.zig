@@ -150,6 +150,10 @@ pub const queue_in_order: u32 = 1 << 1;
 pub const ListDesc = extern struct { stype: u32 = 0xf, pNext: ?*const anyopaque = null, ordinal: u32 = 0, flags: u32 = 0 };
 pub const list_in_order: u32 = 1 << 3;
 pub const DeviceAllocDesc = extern struct { stype: u32 = 0x15, pNext: ?*const anyopaque = null, flags: u32 = 0, ordinal: u32 = 0 };
+/// ZE_extension_memory_compression_hints descriptor (stype 0x1000b) chained on DeviceAllocDesc.pNext.
+pub const MemoryCompressionHintsExtDesc = extern struct { stype: u32 = 0x1000b, pNext: ?*const anyopaque = null, flags: u32 = compression_uncompressed };
+/// ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED: keep P2P spin buffers and epoch flags out of render compression.
+pub const compression_uncompressed: u32 = 1 << 1;
 pub const HostAllocDesc = extern struct { stype: u32 = 0x16, pNext: ?*const anyopaque = null, flags: u32 = 0 };
 pub const ModuleDesc = extern struct {
     stype: u32 = 0x1b,
@@ -295,7 +299,7 @@ pub const Gpu = struct {
     /// Opens `out.len` peer-accessible devices of `device_id` on one driver and one shared Level Zero context.
     pub fn openPeers(device_id: u32, out: []Gpu) Error!void {
         if (out.len == 0 or out.len > 8) return error.NoDevice;
-        var lib = std.DynLib.open("libze_loader.so.1") catch return error.LoaderUnavailable;
+        var lib = try openLoader();
         errdefer lib.close();
         const api = try resolve(Api, &lib);
         try check(api.zeInit(1)); // ZE_INIT_FLAG_GPU_ONLY
@@ -336,7 +340,8 @@ pub const Gpu = struct {
             try check(api.zeContextCreate(drv, &.{}, &ctx));
             for (out, 0..) |*g, i| {
                 g.* = .{
-                    .lib = if (i == 0) lib else undefined,
+                    // Peers borrow the loader handle for late-resolved queries; rank 0 closes it.
+                    .lib = lib,
                     .api = api,
                     .driver = drv,
                     .device = picked[i],
@@ -433,6 +438,15 @@ pub const Gpu = struct {
         return g.keepMem(p.?);
     }
 
+    pub fn deviceAllocUncompressed(g: *Gpu, size: usize) Error!*anyopaque {
+        const hint: MemoryCompressionHintsExtDesc = .{};
+        const desc: DeviceAllocDesc = .{ .pNext = &hint };
+        var p: ?*anyopaque = null;
+        const rc = g.api.zeMemAllocDevice(g.context, &desc, size, 4096, g.device, &p);
+        if (rc != 0 or p == null) return g.deviceAlloc(size);
+        return g.keepMem(p.?);
+    }
+
     pub fn hostAlloc(g: *Gpu, size: usize) Error!*anyopaque {
         var p: ?*anyopaque = null;
         try check(g.api.zeMemAllocHost(g.context, &.{}, size, 4096, &p));
@@ -485,9 +499,18 @@ pub const Gpu = struct {
 
     /// Host-visible timestamped events (GPU time of each kernel).
     pub fn events(g: *Gpu, comptime n: usize) Error![n]H {
+        return g.eventsWithFlags(n, pool_host_visible | pool_kernel_timestamp);
+    }
+
+    /// Host-visible events without kernel timestamps (lower signal overhead for DMA pipelines).
+    pub fn eventsHost(g: *Gpu, comptime n: usize) Error![n]H {
+        return g.eventsWithFlags(n, pool_host_visible);
+    }
+
+    fn eventsWithFlags(g: *Gpu, comptime n: usize, flags: u32) Error![n]H {
         @setEvalBranchQuota(100000);
         var pool: H = null;
-        try check(g.api.zeEventPoolCreate(g.context, &.{ .flags = pool_host_visible | pool_kernel_timestamp, .count = n }, 1, @ptrCast(&g.device), &pool));
+        try check(g.api.zeEventPoolCreate(g.context, &.{ .flags = flags, .count = n }, 1, @ptrCast(&g.device), &pool));
         _ = try keep(&g.owned.pools, pool, g.api.zeEventPoolDestroy);
         var out: [n]H = @splat(null);
         for (&out, 0..) |*e, i| {
@@ -546,4 +569,13 @@ test "close drains every list before it destroys anything, and destroys nothing 
     try std.testing.expect(Gpu.release(&api, null, &o));
     // both lists drained, then the kernel, both lists, the memory and the context
     try std.testing.expectEqualStrings("ssdddfd", Fake.calls[0..Fake.n]);
+}
+
+/// Level Zero's loader file; --confidential's loader policy does not list it, so a confined process never opens it.
+pub const loader = "libze_loader.so.1";
+
+/// The loader, after --confidential's loader policy (sys.load_policy) allows it: every Level Zero open comes here.
+pub fn openLoader() error{LoaderUnavailable}!std.DynLib {
+    if (!@import("sys").load_policy.allows(loader)) return error.LoaderUnavailable;
+    return std.DynLib.open(loader) catch error.LoaderUnavailable;
 }

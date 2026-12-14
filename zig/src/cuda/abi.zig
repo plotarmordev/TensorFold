@@ -22,6 +22,7 @@ pub const stream_non_blocking: c_uint = 1;
 pub const event_disable_timing: c_uint = 2;
 pub const host_alloc_portable: c_uint = 1;
 pub const host_alloc_devicemap: c_uint = 2;
+pub const host_register_portable: c_uint = 1;
 pub const host_register_devicemap: c_uint = 2;
 pub const host_register_iomemory: c_uint = 4; // the range is device or I/O memory, not RAM
 
@@ -52,6 +53,7 @@ pub const FunctionAttribute = enum(c_int) {
     ptx_version = 5,
     binary_version = 6,
     max_dynamic_shared_size_bytes = 8,
+    preferred_shared_memory_carveout = 9,
     non_portable_cluster_size_allowed = 14,
 };
 

@@ -9,6 +9,21 @@ const messages = @import("messages.zig");
 const images = @import("images.zig");
 const t = std.testing;
 
+test "model discovery anchor: the off path omits the new key and the enabled path publishes true" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var srv = server(null, false);
+    const off = (try listed(a, &srv))[0].object.get("capabilities").?.object;
+    try t.expect(off.get("prefill_anchor") == null);
+    try t.expectEqual(false, off.get("cache_salt").?.bool);
+    try t.expectEqual(false, off.get("confidential_keep").?.bool);
+    try t.expectEqual(false, off.get("warm_turns").?.bool);
+    srv.info.prefill_anchor = true;
+    const on = (try listed(a, &srv))[0].object.get("capabilities").?.object;
+    try t.expectEqual(true, on.get("prefill_anchor").?.bool);
+}
+
 pub const Wire = struct {
     out: std.Io.Writer.Allocating,
     pub fn write(ctx: *anyopaque, bytes: []const u8) error{Closed}!void {
@@ -47,6 +62,7 @@ pub fn server(vision: ?api.Vision, video_decoder: bool) Server {
     srv.info = .{ .vision = vision };
     srv.config = .{ .served_name = "model", .model_ids = &.{ "model", "alias" } };
     srv.idle_manager = null;
+    srv.switch_state = null; // no --allow-switch: the listing is main's own
     srv.thinking_switch = false;
     srv.effort_levels = &.{};
     srv.think_close = &.{};
@@ -140,4 +156,29 @@ test "input_types lists audio after text and image when the engine has an audio 
     const types = (try @import("input_types.zig").Inputs.value(.{ .image = true, .audio = true }, arena.allocator())).array;
     try t.expectEqual(@as(usize, 3), types.len);
     for ([_][]const u8{ "text", "image", "audio" }, types) |want, got| try t.expectEqualStrings(want, got.string);
+}
+
+test "model discovery input types: an audio part is a named 400 on a text-only server and on one that takes images" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { vision: ?api.Vision, message: []const u8 };
+    const cases = [_]Case{
+        .{ .vision = null, .message = "this server accepts text parts only; image, audio and video inputs are unsupported" },
+        .{ .vision = offer(false), .message = "content parts must be text or image_url; audio and video inputs are unsupported" },
+    };
+    const bodies = [_][]const u8{
+        \\[{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "YQ==", "format": "wav"}}, {"type": "text", "text": "x"}]}]
+        ,
+        \\[{"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,YQ=="}}]}]
+        ,
+    };
+    for (cases) |c| for (bodies) |text| {
+        var srv = server(c.vision, false);
+        var cx: Cx = .{ .a = a };
+        const body = (try json.parse(a, text)).ok;
+        try t.expectError(error.Refused, messages.normalizeWith(&cx, body, "system", false, srv.media()));
+        try t.expectEqual(@as(u16, 400), cx.status());
+        try t.expectEqualStrings(c.message, cx.message);
+    };
 }

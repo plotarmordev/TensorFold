@@ -1,0 +1,44 @@
+//! kernels math public interface.
+const std = @import("std");
+const spv = @import("spv.zig");
+pub const GEMV_ROWS_PER_WG = @import("kernels_math_gemv_rows_per_wg.zig").GEMV_ROWS_PER_WG;
+pub const GEMM_Q4_TILE_N = @import("kernels_math_gemv_rows_per_wg.zig").GEMM_Q4_TILE_N;
+pub const GEMM_Q4_TILE_M = @import("kernels_math_gemv_rows_per_wg.zig").GEMM_Q4_TILE_M;
+pub const DEQUANT_WG_SIZE = @import("kernels_math_gemv_rows_per_wg.zig").DEQUANT_WG_SIZE;
+pub const GEMM_F16_TILE_M = @import("kernels_math_gemv_rows_per_wg.zig").GEMM_F16_TILE_M;
+pub const GEMM_F16_TILE_N = @import("kernels_math_gemv_rows_per_wg.zig").GEMM_F16_TILE_N;
+pub const FWHT_BLOCK_SIZE = @import("kernels_math_gemv_rows_per_wg.zig").FWHT_BLOCK_SIZE;
+pub const TFQ3_BLOCK_SIZE = @import("kernels_math_gemv_rows_per_wg.zig").TFQ3_BLOCK_SIZE;
+pub const WmmaBMode = @import("kernels_math_gemv_rows_per_wg.zig").WmmaBMode;
+pub const reduceWave32 = @import("kernels_math_gemv_rows_per_wg.zig").reduceWave32;
+pub const loadScaleOrBias = @import("kernels_math_gemv_rows_per_wg.zig").loadScaleOrBias;
+pub const divByGroupSize = @import("kernels_math_gemv_rows_per_wg.zig").divByGroupSize;
+pub const extractNibbleF32 = @import("kernels_math_gemv_rows_per_wg.zig").extractNibbleF32;
+pub const extractByteF32 = @import("kernels_math_gemv_rows_per_wg.zig").extractByteF32;
+pub const sumV4 = @import("kernels_math_gemv_rows_per_wg.zig").sumV4;
+pub const dotQ4WordOnly = @import("kernels_math_gemv_rows_per_wg.zig").dotQ4WordOnly;
+pub const dotQ8WordOnly = @import("kernels_math_gemv_rows_per_wg.zig").dotQ8WordOnly;
+pub const buildGemvF16 = @import("kernels_math_gemv_rows_per_wg.zig").buildGemvF16;
+pub const buildGemvBf16 = @import("kernels_math_gemv_rows_per_wg.zig").buildGemvBf16;
+pub const buildGemvQ4 = @import("kernels_math_gemv_rows_per_wg.zig").buildGemvQ4;
+pub const buildGemvQ8 = @import("kernels_math_gemv_rows_per_wg.zig").buildGemvQ8;
+pub const buildGemmQ4 = @import("kernels_math_gemv_rows_per_wg.zig").buildGemmQ4;
+pub const buildQ4DequantF16 = @import("kernels_math_gemv_rows_per_wg.zig").buildQ4DequantF16;
+pub const emitTailLoad8Elem = @import("kernels_math_gemv_rows_per_wg.zig").emitTailLoad8Elem;
+pub const emitTailLoad8Bf16ToF16 = @import("kernels_math_gemv_rows_per_wg.zig").emitTailLoad8Bf16ToF16;
+pub const emitZero8F16Lds = @import("kernels_math_gemv_rows_per_wg.zig").emitZero8F16Lds;
+pub const emitWmmaGemm = @import("kernels_math_emit_wmma_gemm.zig").emitWmmaGemm;
+pub const buildGemmWmmaF16NN = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaF16NN;
+pub const buildGemmWmmaF16NT = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaF16NT;
+pub const buildGemmWmmaF16 = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaF16;
+pub const buildGemmWmmaQ4 = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaQ4;
+pub const buildGemmWmmaQ8 = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaQ8;
+pub const buildGemmWmmaBf16 = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaBf16;
+pub const buildGemmWmmaBf16Native = @import("kernels_math_emit_wmma_gemm.zig").buildGemmWmmaBf16Native;
+pub const buildGemmSimdF16 = @import("kernels_math_emit_wmma_gemm.zig").buildGemmSimdF16;
+pub const buildFwht128 = @import("kernels_math_emit_wmma_gemm.zig").buildFwht128;
+pub const extractTfq3Bit = @import("kernels_math_emit_wmma_gemm.zig").extractTfq3Bit;
+pub const buildGemvTfq3 = @import("kernels_math_emit_wmma_gemm.zig").buildGemvTfq3;
+test {
+    _ = @import("kernels_math_tests.zig");
+}

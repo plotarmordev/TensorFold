@@ -63,6 +63,8 @@ test "draft sources: Metal Qwen27 copies and DFlash2 use actual slot and head fa
     var b: q.Metal = undefined;
     b.runner = &runner;
     b.draft = null;
+    b.external = false;
+    b.features_state = .{};
     b.timed = 0;
     b.window = 16;
     b.copies = false;
@@ -152,11 +154,16 @@ test "draft sources: Metal Gemma loaders identify DFlash and the MTP assistant" 
 test "draft sources: Metal Flash Next replay and shared rounds name the checkpoint MTP and copies" {
     const legacy = @import("flashnext_host.zig").draft_sources;
     try std.testing.expect(legacy.mtp and legacy.copies and legacy.drafter == null);
+    var primary: tf.flashnext_replay.Model = undefined;
+    primary.has_mtp = true;
     var b: tf.flashnext_backend.Backend = undefined;
+    b.primary = &primary;
     b.costs = null;
     b.sessions = &.{};
     b.serial_drafts = false;
     try check(b.facts(), null, true, true);
+    primary.has_mtp = false;
+    try check(b.facts(), null, true, false);
 }
 
 test "qwen27 window: native facts expose device width, node budget and hybrid copy policy" {

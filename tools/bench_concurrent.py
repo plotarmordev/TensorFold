@@ -5,12 +5,12 @@ at once, stream i with seed ``seed + i`` (greedy: all ``seed``), each ``--tokens
 (tokens - 1) / (last token - first token) and time to first token. Aggregate tok/s = the streams' tokens after
 their first / (last token of any stream - first token of any stream). Medians over ``--reps``.
 
-``--mixed``: request i takes prompt i % 2 and seed seed + i // 2; also reports the steady aggregate, over the time
-every stream is live (tokens split by the characters each stream delivered inside that window).
+``--mixed``: request i takes prompt i % 2 and seed seed + i // 2. The steady aggregate needs every stream measured
+and a shared output window. It estimates tokens from the characters each stream delivered in that window.
 ``--alone``: runs every request alone first and checks each concurrent reply's token-id hash (``token_sha256``)
 against it; ``--serial`` checks the alone runs against ``"draft": false``. Both counts are a report, not a gate:
-the cell names them ``vacuous`` when they compared nothing (``alone``: a rep in which no two streams decoded at once,
-so the server served them one at a time; ``serial``: the drafted runs accepted no draft, or the plain ones drafted,
+the cell names them ``vacuous`` when they compared nothing (``alone``: a rep with fewer than two observed decode
+spans, or without overlap between those spans; ``serial``: the drafted runs accepted no draft, or the plain ones drafted,
 or the server reports no draft counters). ``--no-seed``: sampled requests carry
 no seed (mlx_lm's server batches only those), for measuring a standard; no hash checks then. Run a standard with its
 prompt cache off (mlx_lm: ``--prompt-cache-size 0``): a cached reply can arrive as one text piece. Tokens come from
@@ -85,11 +85,13 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
         body["seed"] = seed
     if not draft:
         body["draft"] = False
+    if "cache_salt" in item:
+        body["cache_salt"] = item["cache_salt"]
     if temperature > 0:
         body.update(top_k=20, top_p=0.95)
     if item["kind"] == "chat":
         url = base + "/v1/chat/completions"
-        body["messages"] = [{"role": "user", "content": item["prompt"]}]
+        body["messages"] = item.get("messages") or [{"role": "user", "content": item["prompt"]}]
         if bench_thinking.request_off(item):
             body["chat_template_kwargs"] = {"enable_thinking": False}
     else:
@@ -161,20 +163,24 @@ def together(base: str, model: str, specs: list[tuple[dict, int | None]], tokens
 def aggregates(runs: list[dict]) -> dict:
     done = [r for r in runs if r["decode_tps"] is not None]
     out: dict = {"failed": sum(1 for r in runs if r.get("error")), "unmeasured": sum(1 for r in runs if r.get("unmeasured")),
-                 "aggregate_tps": 0.0, **bench_timing.workload(runs)}
+                 "aggregate_tps": 0.0, "steady_overlap_s": None, "measured_decode_requests": len(done),
+                 **bench_timing.workload(runs)}
     if not done:
         return out
     first = min(r["first"] for r in done)
     last = max(r["last"] for r in done)
     if last > first:
         out["aggregate_tps"] = sum(r["tokens"] - 1 for r in done) / (last - first)
-    lo, hi = max(r["first"] for r in done), min(r["last"] for r in done)       # every stream live
-    if len(done) > 1 and hi > lo:
+    if len(done) < 2 or len(done) != len(runs) or not out["timing_valid"]:
+        return out
+    lo, hi = max(r["first"] for r in done), min(r["last"] for r in done)
+    if hi > lo:
         share = 0.0
         for r in done:
             chars = sum(c for _, c in r["pieces"]) or 1
             share += r["tokens"] * sum(c for t, c in r["pieces"] if lo <= t <= hi) / chars
         out["steady_tps"] = share / (hi - lo)
+        out["steady_overlap_s"] = hi - lo
     return out
 
 
@@ -330,7 +336,7 @@ def main() -> None:
                     rep["pooled"] = bench_metrics.pooled(runs)
                     rep["evidence"] = [{k: r.get(k) for k in ("prompt_tokens", "cached_tokens", "tokens",
                                        "cache_state", "complete", "token_sha", "token_sha256", "output_sha256",
-                                       "completion", "finish_reasons", "tool_calls", "tool_sha256")}
+                                       "completion", "finish_reasons", "tool_calls", "tool_sha256", "speculative")}
                                        for r in runs]
                     rep["client_intervals"] = [{"start": r["sent"], "first": r.get("first"),
                                                 "last": r.get("last"), "end": r.get("completed"),
@@ -364,19 +370,29 @@ def main() -> None:
                 cell["timing_valid"] = valid
                 for key in ("end_to_end_tps", "makespan_s"):
                     cell[key] = statistics.median(r[key] for r in reps) if valid else None
-                if all("steady_tps" in r for r in reps):
+                steady = all(r["steady_overlap_s"] is not None for r in reps)
+                cell["steady_overlap_s"] = statistics.median(r["steady_overlap_s"] for r in reps) if steady else None
+                if steady:
                     cell["steady_tps"] = round(statistics.median(r["steady_tps"] for r in reps), 1)
                 if alone:
                     checks = [v for r in reps for v in r["equal_alone"]]
                     cell["alone"] = {"equal": checks.count(True), "unequal": checks.count(False),
                                      "failed": checks.count(None)}
                     apart = sum(r["overlapped"] is False for r in reps)
+                    unknown = sum(r["overlapped"] is None for r in reps)
+                    reasons = []
                     if apart:
-                        cell["alone"]["vacuous"] = f"{apart} of {len(reps)} reps had no two streams decoding at once"
+                        reasons.append(f"{apart} of {len(reps)} reps had no two streams decoding at once")
+                    if unknown:
+                        reasons.append(f"{unknown} of {len(reps)} reps had fewer than two observed decode spans")
+                    if reasons:
+                        cell["alone"]["vacuous"] = "; ".join(reasons)
                 if args.serial:
-                    checks = [v.get("serial_equal") for v in alone.values()]
+                    keys = {(prompt["name"], seed) for prompt, seed in specs[:n]}
+                    references = {key: alone[key] for key in keys}
+                    checks = [ref["serial_equal"] for ref in references.values()]
                     cell["serial"] = {"equal": checks.count(True), "unequal": checks.count(False),
-                                      "failed": checks.count(None), **serial_evidence(alone)}
+                                      "failed": checks.count(None), **serial_evidence(references)}
                 errors = sorted({e for r in reps for e in r["errors"]})
                 if errors:
                     cell["errors"] = errors[:3]

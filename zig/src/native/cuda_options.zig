@@ -2,14 +2,27 @@
 const std = @import("std");
 const api = @import("engine_api");
 
+/// Sets what `o` asks of `F` in `opts`, plus `bound` when `F.Options` carries it.
+pub fn setBound(comptime F: type, o: api.Open, opts: *F.Options, bound: anytype, problem: *[]const u8) bool {
+    if (!set(F, o, opts, problem)) return false;
+    if (@hasField(F.Options, "bound")) opts.bound = bound;
+    return true;
+}
+
 /// Sets what `o` asks of `F` in `opts`; false with `problem` set when F cannot take a flag given (--precision).
 pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8) bool {
+    const requested = if (comptime @hasDecl(F, "requestedLanes")) F.requestedLanes(o.lanes, o.lanes_fixed) catch |err| {
+        problem.* = F.explain(null, err) orelse @errorName(err);
+        return false;
+    } else o.lanes;
+    if (@hasField(F.Options, "slide_forget")) opts.slide_forget = api.pocket_usage.enabled(o.slide, o.slide_forget);
     if (@hasField(F.Options, "mtp_drafts")) opts.mtp_drafts = o.mtp_drafts;
     if (@hasField(F.Options, "mtp_confidence")) opts.mtp_confidence = o.mtp_confidence;
     if (@hasField(F.Options, "mtp_drafts") and o.mtp_drafts == 0) opts.drafts = false;
-    if (@hasField(F.Options, "lanes")) opts.lanes = o.lanes;
+    if (@hasField(F.Options, "lanes")) opts.lanes = requested;
     if (@hasField(F.Options, "lanes_fixed")) opts.lanes_fixed = o.lanes_fixed;
     if (@hasField(F.Options, "one_stream")) opts.one_stream = o.lanes == 1;
+    if (@hasField(F.Options, "prompt_cache_gib")) opts.prompt_cache_gib = o.prompt_cache_gib; // Flash Next: TF_KV_SHARE
     if (@hasField(F.Options, "rank")) {
         opts.tp = @intCast(o.tp);
         opts.rank = @intCast(o.rank);
@@ -28,6 +41,12 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
             if (comptime @hasField(L, "max_frames")) opts.vision.?.max_frames = vo.max_frames;
         }
     }
+    if (o.variant) |variant| {
+        if (comptime @hasField(F.Options, "variant")) opts.variant = variant else {
+            problem.* = "--variant: this family has no checkpoint manifest profiles";
+            return false;
+        }
+    }
     if (o.precision) |p| {
         if (!@hasField(F.Options, "precision")) {
             problem.* = "--precision: this CUDA family reads no NVFP4 checkpoint; serve it without --precision";
@@ -38,12 +57,30 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
             return false;
         };
     }
+    if (o.embedding_residency) |p| {
+        if (comptime @hasField(F.Options, "embedding_residency")) {
+            opts.embedding_residency = std.meta.stringToEnum(@FieldType(F.Options, "embedding_residency"), @tagName(p)) orelse {
+                problem.* = "--embedding-residency: this CUDA family does not accept the selected embedding residency";
+                return false;
+            };
+        } else {
+            problem.* = "--embedding-residency: this CUDA family does not support mapped host embedding rows";
+            return false;
+        }
+    }
+    if (comptime @hasField(F.Options, "embedding_residency_explicit")) opts.embedding_residency_explicit = o.embedding_residency != null;
     if (comptime @hasField(F.Options, "drafter")) opts.drafter = o.drafter;
     if (comptime @hasField(F.Options, "drafter_bits")) opts.drafter_bits = o.drafter_bits;
     if (comptime @hasField(F.Options, "rope_yarn")) opts.rope_yarn = o.rope_yarn;
     if (@hasField(F.Options, "kv8")) opts.kv8 = o.kv8;
     if (@hasField(F.Options, "prompt_int8")) opts.prompt_int8 = o.prompt_int8;
     if (@hasField(F.Options, "loops")) opts.loops = o.loops;
+    if (@hasField(F.Options, "loop_adapter")) opts.loop_adapter = o.loop_adapter;
+    if (@hasField(F.Options, "loop_passes")) if (o.loop_passes) |t| {
+        opts.loop_passes = t;
+    };
+    if (@hasField(F.Options, "loop_cd_omega")) opts.loop_cd_omega = o.loop_cd_omega;
+    if (@hasField(F.Options, "loop_cd_ref_first")) opts.loop_cd_ref_first = o.loop_cd_ref_first;
     if (@hasField(F.Options, "learn_conversations")) opts.learn_conversations = o.learn_conversations;
     return true;
 }
@@ -81,6 +118,18 @@ test "native family options forward lane counts and fixedness only when declared
     try std.testing.expect(fixed.lanes_fixed);
 }
 
+test "--prompt-cache-gib reaches a family that declares it, unset as unset (Flash Next's TF_KV_SHARE decides by it)" {
+    const F = struct {
+        pub const Options = struct { prompt_cache_gib: ?f64 = 1 };
+    };
+    var why: []const u8 = "";
+    var opts: F.Options = .{};
+    for ([_]?f64{ 0, 2.5, null }) |g| {
+        try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen4_exp", .prompt_cache_gib = g }, &opts, &why));
+        try std.testing.expectEqual(g, opts.prompt_cache_gib);
+    }
+}
+
 test "prompt precision: family options receive both explicit int8 and default bf16" {
     const F = struct {
         pub const Options = struct { prompt_int8: bool = false };
@@ -91,6 +140,28 @@ test "prompt precision: family options receive both explicit int8 and default bf
         try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .prompt_int8 = on }, &opts, &why));
         try std.testing.expectEqual(on, opts.prompt_int8);
     }
+}
+
+test "embedding residency is forwarded only to families that implement it" {
+    const Supported = struct {
+        pub const Options = struct { embedding_residency: enum { auto, device, host } = .auto, embedding_residency_explicit: bool = false };
+    };
+    const Unsupported = struct {
+        pub const Options = struct {};
+    };
+    var supported: Supported.Options = .{};
+    var unsupported: Unsupported.Options = .{};
+    var why: []const u8 = "";
+    try std.testing.expect(set(Supported, .{ .dir = "d", .model_type = "qwen3_5", .embedding_residency = .host }, &supported, &why));
+    try std.testing.expectEqual(@as(@TypeOf(supported.embedding_residency), .host), supported.embedding_residency);
+    try std.testing.expect(supported.embedding_residency_explicit);
+    supported = .{};
+    try std.testing.expect(set(Supported, .{ .dir = "d", .model_type = "qwen3_5" }, &supported, &why));
+    try std.testing.expect(!supported.embedding_residency_explicit);
+    try std.testing.expect(set(Supported, .{ .dir = "d", .model_type = "qwen3_5", .embedding_residency = .auto }, &supported, &why));
+    try std.testing.expect(supported.embedding_residency_explicit);
+    try std.testing.expect(!set(Unsupported, .{ .dir = "d", .model_type = "other", .embedding_residency = .host }, &unsupported, &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "does not support") != null);
 }
 
 test "full-only precision: checkpoint is unknown before a family can load or allocate" {
@@ -109,4 +180,18 @@ test "full-only precision: checkpoint is unknown before a family can load or all
     var existing: Both.Options = .{};
     try std.testing.expect(set(Both, .{ .dir = "d", .model_type = "nemotron_h", .precision = .checkpoint }, &existing, &why));
     try std.testing.expectEqual(@as(?@typeInfo(@TypeOf(existing.precision)).optional.child, .checkpoint), existing.precision);
+}
+
+test "fact usage: native CUDA options require both slide and explicit forgetting" {
+    const F = struct {
+        pub const Options = struct { slide_forget: bool = true };
+    };
+    for ([_]bool{ false, true }) |slide| for ([_]bool{ false, true }) |forget| {
+        var o: F.Options = .{};
+        var why: []const u8 = "";
+        const request: api.Open = .{ .dir = "d", .model_type = "nemotron_h", .slide = slide, .slide_forget = forget };
+        try std.testing.expect(set(F, request, &o, &why));
+        try std.testing.expectEqual(slide and forget, o.slide_forget);
+        try std.testing.expectEqual(slide and forget, api.pocket_usage.enabled(request.slide, request.slide_forget));
+    };
 }

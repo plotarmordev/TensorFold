@@ -202,13 +202,18 @@ pub fn run(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
 }
 
 fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize, request: []const u8, chat_route: bool, lane: bool) !Seen {
+    return runModeBudget(a, kind, reply, extra, stream, stride, request, chat_route, lane, 0, false, null);
+}
+
+fn runModeBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize, request: []const u8, chat_route: bool, lane: bool, default_budget: i64, enable_thinking: bool, body_override: ?json.Value) !Seen {
     var fx = try Fixture.init(a, kind);
     defer fx.deinit();
     var problem: []const u8 = "";
     const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
     defer hf.deinit();
     var script: Script = .{ .a = a, .reply = reply, .stride = stride, .lane = lane };
-    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
+    var key: @import("ids.zig").Key = .of(@import("ids.zig").test_key_text);
+    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = enable_thinking, .use_drafts = false, .thinking_budget = default_budget, .tool_id_key = &key }, null);
     defer srv.deinit();
     var grammars: Grammars = .{};
     var tool_grammars: Grammars = .{};
@@ -221,11 +226,14 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
     defer if (comptime @hasField(Server, "tool_grammars")) {
         srv.tool_grammars = null;
     };
-    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":{s}{s}}}", .{ request, if (stream) "true" else "false", extra });
+    const input = if (body_override) |value| value else blk: {
+        const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":{s}{s}}}", .{ request, if (stream) "true" else "false", extra });
+        break :blk (try json.parseText(a, body)).ok;
+    };
     var got: Got = .{ .a = a };
     var conn = try @import("http_conn.zig").Conn.init(a, -1, "fixture");
     defer conn.deinit();
-    openai.run(srv, a, got.out(), .{ .conn = &conn }, chat_route, (try json.parseText(a, body)).ok);
+    openai.run(srv, a, got.out(), .{ .conn = &conn }, chat_route, input);
     var reasoning: std.ArrayList(u8) = .empty;
     var content: std.ArrayList(u8) = .empty;
     var ids: std.ArrayList(u8) = .empty;
@@ -280,6 +288,12 @@ pub fn ask(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
 /// The same route, whose scripted backend commits through the production lane Stream.
 pub fn askLane(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize) !Seen {
     return runMode(a, kind, reply, extra, stream, stride, "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]", true, true);
+}
+pub fn askLaneBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize, budget: i64) !Seen {
+    return runModeBudget(a, kind, reply, extra, stream, stride, "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]", true, true, budget, true, null);
+}
+pub fn askLaneBody(a: std.mem.Allocator, kind: []const u8, reply: []const u32, body: json.Value, stream: bool, stride: usize) !Seen {
+    return runModeBudget(a, kind, reply, "", stream, stride, "", true, true, 0, false, body);
 }
 
 fn askRaw(a: std.mem.Allocator, reply: []const u32, stream: bool, stride: usize) !Seen {
@@ -336,7 +350,9 @@ test "Inkling 2 reply: repeated blocks and a native JSON tool call agree whole a
     const got = try probe(arena.allocator(), raw, tools);
     try t.expectEqualStrings("Check ", got.reasoning);
     try t.expectEqualStrings("Before After", got.content);
-    try t.expectEqualStrings("call_0", got.ids);
+    try t.expectEqual(@as(usize, 29), got.ids.len);
+    try t.expect(std.mem.startsWith(u8, got.ids, "call_"));
+    for (got.ids["call_".len..]) |c| try t.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
     try t.expectEqualStrings("lookup", got.names);
     try t.expectEqualStrings("{\"q\":\"x\",\"nested\":{\"ok\":true}}", got.arguments);
 }
@@ -465,19 +481,19 @@ test "Inkling 2 reply: a special token between a character's byte tokens leaves 
     }
 }
 
-/// The release fixture tokenizer's id for a control spelling: KS50's fixtures name the full tokenizer's 2000xx ids.
+/// The release fixture tokenizer's control id; the regression fixtures name the full tokenizer's 2000xx ids.
 pub fn control(a: std.mem.Allocator, spelling: []const u8) !u32 {
     const ids = try encodeReply(a, spelling);
     try t.expectEqual(@as(usize, 1), ids.len);
     return ids[0];
 }
 
-/// A KS50 fixture: its control spellings as the fixture tokenizer's ids, its byte and word ids exactly.
+/// A reply fixture: its control spellings as the fixture tokenizer's ids, its byte and word ids exactly.
 pub fn fixture(a: std.mem.Allocator, opener: []const u8, ids: []const u32) ![]const u32 {
     return std.mem.concat(a, u32, &.{ &.{ try control(a, "<|message_model|>"), try control(a, opener) }, ids });
 }
 
-test "Inkling 2 reply: KS50 1, a bare grammar reply cut by the token cap returns its call cut, no markup" {
+test "Inkling 2 reply: a bare grammar reply cut by the token cap returns its call cut, no markup" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -488,7 +504,7 @@ test "Inkling 2 reply: KS50 1, a bare grammar reply cut by the token cap returns
     try t.expectEqualStrings("length", got.finish);
 }
 
-test "Inkling 2 reply: KS50 2, a stop spelled across a removed special shows nothing of it, streamed one token a time" {
+test "Inkling 2 reply: a stop spelled across a removed special shows nothing of it, streamed one token a time" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -498,7 +514,7 @@ test "Inkling 2 reply: KS50 2, a stop spelled across a removed special shows not
     try t.expectEqualStrings("stop", got.finish);
 }
 
-test "Inkling 2 reply: KS50 3, a stop after an invalid byte is placed in the exact bytes, not the lossy text" {
+test "Inkling 2 reply: a stop after an invalid byte is placed in the exact bytes, not the lossy text" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -506,7 +522,7 @@ test "Inkling 2 reply: KS50 3, a stop after an invalid byte is placed in the exa
     try t.expectEqualStrings("\u{fffd}", got.content);
 }
 
-test "Inkling 2 reply: KS50 4, an unfinished character at the cap reads as one replacement" {
+test "Inkling 2 reply: an unfinished character at the cap reads as one replacement" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -515,7 +531,7 @@ test "Inkling 2 reply: KS50 4, an unfinished character at the cap reads as one r
     try t.expectEqualStrings("length", got.finish);
 }
 
-test "Inkling 2 reply: KS50 5, a stop inside thinking cuts what is shown, never the usage" {
+test "Inkling 2 reply: a stop inside thinking cuts what is shown, never the usage" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -525,7 +541,7 @@ test "Inkling 2 reply: KS50 5, a stop inside thinking cuts what is shown, never 
     try t.expectEqual(@as(i64, 3), got.usage.reasoning);
 }
 
-test "Inkling 2 reply: KS50 6, a bare reply's unoffered envelope is reported as the shared route reports it" {
+test "Inkling 2 reply: a bare reply's unoffered envelope is reported as the shared route reports it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -538,7 +554,7 @@ test "Inkling 2 reply: KS50 6, a bare reply's unoffered envelope is reported as 
     }
 }
 
-test "Inkling 2 reply: KS50 7, a stop of ten two-byte characters ends the reply at its last byte token" {
+test "Inkling 2 reply: a stop of ten two-byte characters ends the reply at its last byte token" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

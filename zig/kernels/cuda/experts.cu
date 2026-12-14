@@ -208,6 +208,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = picks[p];
     pk[p] = e;
+    if (e < 0 || e >= E) continue;
     atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
@@ -216,6 +217,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = pk[p];
+    if (e < 0 || e >= E) continue;
     int rank = 0;
     for (int q = 0; q < p; ++q) rank += pk[q] == e;
     members[off[e] + rank] = p;
@@ -236,6 +238,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = picks[p];
     pk[p] = e;
+    if (e < 0 || e >= E) continue;
     atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
@@ -244,6 +247,7 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = pk[p];
+    if (e < 0 || e >= E) continue;
     int rank = 0;
     for (int q = 0; q < p; ++q) rank += pk[q] == e;
     members[off[e] + rank] = p;
@@ -259,14 +263,15 @@ __device__ __forceinline__ void rank_pairs(const int* __restrict__ picks, int P,
   const int p = blockIdx.x * PLAN_THREADS + tid;
   const bool ok = p < P;
   const int e = ok ? picks[p] : -1 - lane;
+  const bool valid = ok && e >= 0 && e < E;
   const unsigned same = __match_any_sync(0xffffffffu, e);
   const int below = __popc(same & ((1u << lane) - 1u));
   for (int w = 0; w < PLAN_THREADS / 32; ++w) {
     if (warp == w) {
-      const int base = ok ? cnt[e] : 0;
+      const int base = valid ? cnt[e] : 0;
       __syncwarp();
-      if (ok && below == 0) cnt[e] = base + __popc(same);
-      if (ok) rank[p] = base + below;
+      if (valid && below == 0) cnt[e] = base + __popc(same);
+      if (valid) rank[p] = base + below;
     }
     __syncthreads();
   }
@@ -304,7 +309,8 @@ __global__ void __launch_bounds__(PLAN_THREADS)
 __global__ void plan_scatter(const int* __restrict__ picks, int P, int E, const int* __restrict__ rank,
                              const int* __restrict__ hist, int* __restrict__ members) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p < P) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
+  const int e = p < P ? picks[p] : -1;
+  if (e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
 }
 
 // plan_scatter over the first *rows rows' pairs (per a row).
@@ -312,7 +318,58 @@ __global__ void plan_scatter_rows(const int* __restrict__ picks, int P, int E, c
                                   const int* __restrict__ hist, int* __restrict__ members, const int* __restrict__ rows,
                                   int per) {
   const int p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p < min(P, *rows * per)) members[hist[(size_t)(p / PLAN_THREADS) * E + picks[p]] + rank[p]] = p;
+  const bool ok = p < min(P, *rows * per);
+  const int e = ok ? picks[p] : -1;
+  if (ok && e >= 0 && e < E) members[hist[(size_t)(p / PLAN_THREADS) * E + e] + rank[p]] = p;
+}
+
+// plan_kernel ranked by warp match, warps in pair order: same members / items / counts (P <= PLAN_THREADS).
+__device__ __forceinline__ void plan_wm(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
+                                        int* __restrict__ items, int* __restrict__ counts) {
+  __shared__ int cnt[EMAX];
+  __shared__ int off[EMAX];
+  __shared__ int run[EMAX];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  for (int e = tid; e < EMAX; e += PLAN_THREADS) {
+    cnt[e] = 0;
+    run[e] = 0;
+  }
+  __syncthreads();
+  const bool active = tid < P;
+  // Synthetic negative IDs (-1 - lane) only group idle lanes in __match_any_sync; only valid IDs index the arrays.
+  const int e = active ? picks[tid] : -1 - lane;
+  const bool valid = active && e >= 0 && e < E;
+  if (valid) atomicAdd(&cnt[e], 1);
+  __syncthreads();
+  const int o = place_items(tid < E ? cnt[tid] : 0, E, T, items, counts);
+  if (tid < E) off[tid] = o;
+  __syncthreads();
+  const int nw = (P + 31) >> 5;
+  if (warp >= nw) return;   // the warps past the pairs leave; the rest meet at named barrier 1 (32 nw threads)
+  const unsigned same = __match_any_sync(0xffffffffu, e);
+  const int below = __popc(same & ((1u << lane) - 1u));
+  for (int w = 0; w < nw; ++w) {
+    if (warp == w) {
+      const int base = valid ? run[e] : 0;
+      __syncwarp();
+      if (valid && below == 0) run[e] = base + __popc(same);
+      if (valid) members[off[e] + base + below] = tid;
+    }
+    asm volatile("bar.sync 1, %0;" ::"r"(32 * nw) : "memory");
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(PLAN_THREADS)
+    tf_plan_kernel_wm(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
+                      int* __restrict__ items, int* __restrict__ counts) {
+  plan_wm(picks, P, E, T, members, items, counts);
+}
+
+// plan_rows' twin: tf_plan_kernel_wm over the first *rows rows' pairs (per a row)
+extern "C" __global__ void __launch_bounds__(PLAN_THREADS)
+    tf_plan_rows_wm(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
+                    int* __restrict__ items, int* __restrict__ counts, const int* __restrict__ rows, int per) {
+  plan_wm(picks, min(P, *rows * per), E, T, members, items, counts);
 }
 
 } // namespace tf_experts

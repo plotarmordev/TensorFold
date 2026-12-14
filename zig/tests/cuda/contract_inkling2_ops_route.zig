@@ -1,10 +1,9 @@
-//! Inkling 2's router and expert epilogues under the contract: tf_ink2_topk, tf_ink2_gateup, tf_ink2_prompt_tail.
+//! Inkling 2's router and expert epilogues: tf_ink2_topk, core's tf_exl3_gateup_capped, tf_ink2_prompt_tail.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
 const rig_ = @import("contract_rig.zig");
 const ref = @import("contract_inkling2_ops_ref.zig");
-const M = @import("contract_inkling2_model.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -13,21 +12,17 @@ const Sums = ref.Sums;
 const ops = ref.ops;
 const step = ref.step;
 
+const experts = 384;
+const top = 8;
 const route_scale: f32 = 8;
 
-const topk_rule = "the 8 largest score + bias, the lower id on ties, a NaN never picked, a pick's value then -inf; " ++
-    "weights score / (sum of the picks' scores + 1e-20) x 8 in fp32";
+const topk_rule = "the 8 largest score + bias, the lower id on ties, a NaN load as -inf (an all-NaN row repeats the " ++
+    "lowest id, weights NaN), a pick's value then -inf; weights score / (sum of the picks' scores + 1e-20) x 8 in fp32";
 
-fn topkServed(comptime m: M.Model) []const c.Shape {
-    const E = m.experts;
-    const top = m.top;
-    return &.{ .{ .rows = 16, .n = E, .k = top }, .{ .rows = 1, .n = E, .k = top }, .{ .rows = 128, .n = E, .k = top }, .{ .rows = 2048, .n = E, .k = top } };
-}
-
-/// Rows x experts x picks: every row of a call, a block each (Small: 384 experts, Mini: 128, both top 8).
-pub fn topkSpec(unbiased: bool, mini: bool) c.Spec {
-    const served = if (mini) topkServed(M.mini) else topkServed(M.small);
-    const name = if (unbiased) M.named("control: inkling2 ops tf_ink2_topk without the selection bias", mini) else M.named("inkling2 ops tf_ink2_topk (sigmoid scores, bias, route scale 8)", mini);
+/// Rows x experts x picks: every row of a call, a block each (64 threads up to 512 experts, 512 past: ops.topkThreads).
+pub fn topkSpec(unbiased: bool) c.Spec {
+    const served = &[_]c.Shape{ .{ .rows = 16, .n = experts, .k = top }, .{ .rows = 1, .n = experts, .k = top }, .{ .rows = 128, .n = experts, .k = top }, .{ .rows = 2048, .n = experts, .k = top }, .{ .rows = 16, .n = 128, .k = top }, .{ .rows = 1, .n = 128, .k = top }, .{ .rows = 128, .n = 128, .k = top }, .{ .rows = 2048, .n = 128, .k = top }, .{ .rows = 4, .n = 512, .k = top }, .{ .rows = 4, .n = 513, .k = top } };
+    const name = if (unbiased) "control: inkling2 ops tf_ink2_topk without the selection bias" else "inkling2 ops tf_ink2_topk (sigmoid scores, bias, route scale 8)";
     return .{ .name = name, .accum = .none, .depth = ref.noSums, .out = .raw, .nan = .{ .stated = topk_rule }, .served = if (unbiased) served[0..2] else served };
 }
 
@@ -35,15 +30,16 @@ pub fn topkSpec(unbiased: bool, mini: bool) c.Spec {
 pub const Topk = struct {
     kern: *const ops.Kernels,
     unbiased: bool = false,
-    mini: bool = false,
     shape: c.Shape = undefined,
     scores: []f32 = &.{},
     bias: []f32 = &.{},
     dev: [3]u64 = @splat(0),
     out: [2]u64 = @splat(0),
+    wide: u64 = 0, // the same kernel on 512 threads, the launch before ops.topkThreads: ids, then weights
+    want: []u8 = &.{},
 
     pub fn spec(self: *const Topk) c.Spec {
-        return topkSpec(self.unbiased, self.mini);
+        return topkSpec(self.unbiased);
     }
 
     pub fn control(self: *const Topk) ?g.Gate {
@@ -53,8 +49,10 @@ pub const Topk = struct {
     pub fn free(self: *Topk, a: std.mem.Allocator) void {
         a.free(self.scores);
         a.free(self.bias);
+        a.free(self.want);
         self.scores = &.{};
         self.bias = &.{};
+        self.want = &.{};
     }
 
     /// Scores on 1/64 steps of (0, 1) and biases on 1/64 steps of [-1/4, 1/4]: many equal sums, so ties decide.
@@ -67,23 +65,52 @@ pub const Topk = struct {
         for (self.scores) |*v| v.* = ref.int(rng, 1, 63) / 64;
         self.bias = try a.alloc(f32, E);
         for (self.bias) |*v| v.* = ref.int(rng, -16, 16) / 64;
+        // past 64 threads' 8 experts each: the highest id outscores every other, so both launches must reach it
+        if (E >= 512) for (0..shape.rows) |r| {
+            self.scores[r * E + E - 1] = 1;
+            self.bias[E - 1] = 0.25;
+        };
         if (fill == .nonfinite and shape.rows >= 4) {
             for ([_]usize{ 0, 5, 9, 100, E - 1 }) |e| self.scores[e] = ref.nan;
             self.scores[E + 7] = ref.inf;
             for (0..E / 2) |e| self.scores[2 * E + 2 * e] = -ref.inf;
             for ([_]usize{ 3, 40 }) |e| self.scores[3 * E + e] = ref.inf;
             self.scores[3 * E + 41] = -ref.inf;
+            if (shape.rows >= 5) { // all-NaN row: repeats the lowest id, weights NaN
+                for (self.scores[4 * E ..][0..E]) |*v| v.* = ref.nan;
+            }
+            if (shape.rows >= 6) { // the same with one finite control at id 42: it is the first pick, then the lowest id repeats
+                for (self.scores[5 * E ..][0..E]) |*v| v.* = ref.nan;
+                self.scores[5 * E + 42] = 0.5;
+            }
+            // row 6 (if any): +0 / -0 scores, so the bias and then the lower id decide (+0 == -0)
+            if (shape.rows >= 7) for (0..E) |e| {
+                self.scores[6 * E + e] = if (e % 2 == 1) -0.0 else 0.0;
+                if (self.bias[e] == 0) self.bias[e] = -0.0; // odd ids sum to -0, even ids to +0
+            };
         }
         const zero = try a.alloc(f32, E);
         defer a.free(zero);
         @memset(zero, 0);
         self.dev = .{ try ref.input(rig, self.scores), try ref.input(rig, self.bias), try ref.input(rig, zero) };
         self.out = .{ try rig.output(shape.rows * shape.k * 4), try rig.output(shape.rows * shape.k * 4) };
+        self.wide = try rig.scratch(self.count());
         return true;
     }
 
     pub fn run(self: *Topk, rig: *rig_.Rig) !void {
         const bias = if (self.unbiased) self.dev[2] else self.dev[1];
+        if (!self.unbiased) {
+            var a: cuda.Args = .{};
+            for ([_]u64{ self.dev[0], bias, self.wide, self.wide + self.shape.rows * self.shape.k * 4 }) |v| a.add(v);
+            for ([_]usize{ self.shape.n, self.shape.k }) |v| a.add(@as(i32, @intCast(v)));
+            a.add(route_scale);
+            try cuda.launch.launch(self.kern.topk, .{ .grid = .{ .x = @intCast(self.shape.rows) }, .block = .{ .x = 512 } }, rig.s, &a);
+            const gpa = rig.gpu.gpa;
+            gpa.free(self.want);
+            self.want = &.{};
+            self.want = try gpa.dupe(u8, try rig.bytes(self.wide, self.count()));
+        }
         try ops.topk(self.kern, rig.s, self.dev[0], bias, self.out[0], self.out[1], self.shape.rows, self.shape.n, self.shape.k, route_scale);
     }
 
@@ -95,11 +122,16 @@ pub const Topk = struct {
         const E = self.shape.n;
         const K = self.shape.k;
         const rows = self.shape.rows;
+        if (self.want.len != 0 and !std.mem.eql(u8, got[0..self.want.len], self.want))
+            return try std.fmt.bufPrint(msg, "bytes differ from the 512-thread launch from byte {d}", .{std.mem.indexOfDiff(u8, got, self.want).?});
         const sel = try a.alloc(f32, E);
         defer a.free(sel);
         for (0..rows) |r| {
             const sc = self.scores[r * E ..][0..E];
-            for (sel, sc, self.bias) |*v, x, b| v.* = x + b;
+            for (sel, sc, self.bias) |*v, x, b| {
+                const s = x + b;
+                v.* = if (std.math.isNan(s)) -std.math.inf(f32) else s;
+            }
             var ids: [32]usize = undefined;
             var t: f32 = 0;
             for (0..K) |k| {
@@ -149,19 +181,38 @@ fn gateDepth(s: c.Shape) usize {
 /// (row, slot) pairs x a rank's width x the gate/up's K splits: 1 row, 16, a 128-row window, a 2,048-row window.
 pub fn gateupSpec(swapped: bool) c.Spec {
     const served = &[_]c.Shape{ .{ .rows = 8, .n = width, .k = 4 }, .{ .rows = 128, .n = width, .k = 4 }, .{ .rows = 1024, .n = width, .k = 4 }, .{ .rows = 16384, .n = width, .k = 4 }, .{ .rows = 8, .n = width, .k = 2 }, .{ .rows = 128, .n = width, .k = 2 }, .{ .rows = 1024, .n = width, .k = 2 }, .{ .rows = 16384, .n = width, .k = 2 } };
-    const name = if (swapped) "control: inkling2 ops tf_ink2_gateup with the caps swapped" else "inkling2 ops tf_ink2_gateup (softcapped SwiGLU, gate cap 4, up cap 25)";
+    const name = if (swapped) "control: inkling2 exl3 tf_exl3_gateup_capped with the caps swapped" else "inkling2 exl3 tf_exl3_gateup_capped (softcapped SwiGLU, gate cap 4, up cap 25)";
     return .{ .name = name, .accum = .f32, .depth = gateDepth, .out = .f16, .tiles = .{ .{}, .{ .size = 128, .step = 128, .min = 128 }, .{} }, .served = if (swapped) served[0..2] else served };
 }
+
+/// exl3_experts.cu's CappedArgs, field for field: act_mode 3, no clamp.
+pub const CappedArgs = extern struct {
+    z: u64,
+    pick: u64,
+    svh_g: u64,
+    svh_u: u64,
+    suh_d: u64,
+    xd: u64,
+    p: i32,
+    n: i32,
+    sk: i32,
+    experts: i32,
+    limit: f32 = 0,
+    act_mode: i32 = 3,
+    gate_cap: f32,
+    up_cap: f32,
+};
 
 /// xd = H(gcap tanh(g / gcap) sigmoid(g) ucap tanh(u / ucap) suh_d) 2^-3.5, g and u the split sums' H times svh.
 pub const Gateup = struct {
     kern: *const ops.Kernels,
+    capped: cuda.Function, // exl3_experts.Experts.capped
     swapped: bool = false,
     shape: c.Shape = undefined,
     z: []f32 = &.{}, // [(mat * sk + split) * P + pair] * n + column
     sv: [3][]u16 = .{ &.{}, &.{}, &.{} }, // fp16 [experts][n]: svh_g, svh_u, suh_d
     pick: []i32 = &.{},
-    args: ops.GateUpArgs = undefined,
+    args: CappedArgs = undefined,
 
     pub const sums = {};
 
@@ -213,7 +264,10 @@ pub const Gateup = struct {
     }
 
     pub fn run(self: *Gateup, rig: *rig_.Rig) !void {
-        try ops.gateup(self.kern, rig.s, self.args);
+        var a: cuda.Args = .{};
+        a.add(self.args);
+        const grid: cuda.Dim3 = .{ .x = @intCast(self.args.p), .y = @intCast(@divExact(self.args.n, 128)) };
+        try cuda.launch.launch(self.capped, .{ .grid = grid, .block = .{ .x = 32 } }, rig.s, &a);
     }
 
     pub fn count(self: *const Gateup) usize {

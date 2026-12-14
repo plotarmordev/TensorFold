@@ -1,5 +1,6 @@
 //! MLX affine 4-bit, group-64, transposed inputs for Vulkan qmm.comp's qmm_f32 build, checked against float64.
 const std = @import("std");
+const stage1_params = @import("stage1_params");
 const contract = @import("contract");
 const c = contract.spec;
 const Affine = contract.affine.Affine;
@@ -13,37 +14,8 @@ pub const poison: u32 = 0x7fc5_a5a5;
 /// Poisoned elements after each binding's data, so an overrun reads poison rather than past the buffer.
 pub const tail = 16;
 
-/// qmm.comp's push constants (std430); qmm reads the fields params() sets, the rest keep MLX's ComputeParams defaults.
-pub const Params = extern struct {
-    count: u32 = 0,
-    operation: u32 = 0,
-    lhs_size: u32 = 0,
-    rhs_size: u32 = 0,
-    reduce_size: u32 = 0,
-    output_size: u32 = 0,
-    lhs_offset: u32 = 0,
-    rhs_offset: u32 = 0,
-    output_offset: u32 = 0,
-    aux_size: u32 = 0,
-    aux_offset: u32 = 0,
-    matrix_m: u32 = 0,
-    matrix_n: u32 = 0,
-    matrix_k: u32 = 0,
-    flags: u32 = 0,
-    alpha: f32 = 1,
-    beta: f32 = 0,
-    dims: u32 = 0,
-    shape: [4]u32 = .{ 0, 0, 0, 0 },
-    in_strides: [4]u32 = .{ 0, 0, 0, 0 },
-    out_strides: [4]u32 = .{ 0, 0, 0, 0 },
-};
-
-comptime {
-    const names = [_][]const u8{ "count", "operation", "lhs_size", "rhs_size", "reduce_size", "output_size", "lhs_offset", "rhs_offset", "output_offset", "aux_size", "aux_offset", "matrix_m", "matrix_n", "matrix_k", "flags", "alpha", "beta", "dims" };
-    for (names, 0..) |name, i| if (@offsetOf(Params, name) != 4 * i) @compileError("qmm.comp push constant moved: " ++ name);
-    if (@offsetOf(Params, "shape") != 72 or @offsetOf(Params, "in_strides") != 88 or @offsetOf(Params, "out_strides") != 104) @compileError("qmm.comp push constant arrays moved");
-    if (@sizeOf(Params) != 120) @compileError("qmm.comp push constants are 120 bytes");
-}
+/// qmm.comp's push constants (std430), owned by the Vulkan params module; the layout asserts live there.
+pub const Params = stage1_params.Params;
 
 /// Base items of each binding's data: lhs_offset, rhs_offset (words), aux_offset, aux_size and output_offset.
 pub const Offsets = struct { x: usize = 0, w: usize = 0, scales: usize = 0, biases: usize = 0, out: usize = 0 };
@@ -66,8 +38,14 @@ fn depth(s: c.Shape) usize {
     return s.k + 2;
 }
 
-/// qmm_f32 (no defines) only, an operator bring-up gate: no BF16 or model claim; served lists the bring-up cases.
+/// qmm.comp built -DACT_F32 only, an operator bring-up gate: no BF16 or model claim; served lists the bring-up cases.
 pub const spec: c.Spec = .{ .name = "vulkan qmm_f32 affine q4 g64", .accum = .f32, .depth = depth, .out = .f32, .served = &served };
+
+/// Element byte width of the five bindings, in order (x, w, scales, biases, out); probe.zig fails on a SPIR-V mismatch.
+pub const binding_bytes = [_]u32{ 4, 4, 2, 2, 4 };
+
+/// The deliberate mismatch control: widths a no-ACT_F32 build declares; probe.zig refuses a disagreeing build early.
+pub const wrong_binding_bytes = [_]u32{ 2, 4, 2, 2, 2 };
 
 const served = blk: {
     var s: [cases.len]c.Shape = undefined;
@@ -82,16 +60,16 @@ pub const Report = struct { worst: f64 = 0, row: usize = 0, col: usize = 0, max_
 pub const Fixture = struct {
     a: std.mem.Allocator,
     case: Case,
-    /// Logical codes and bf16 values the float64 reference reads; each bf16 value is exact in the f32 bindings.
+    /// Codes and bf16 values the reference reads; uploads are -DACT_F32 layout: x/out f32, scales/biases bf16 u16.
     q: Affine,
     /// Binding 0: x [m, k] at at.x.
     x: []f32,
     /// Binding 1: w [n, k / 8] words at at.w, code k of a row in bits 4 (k % 8) of word k / 8.
     w: []u32,
-    /// Binding 2: scales [n, k / 64] at at.scales.
-    scales: []f32,
-    /// Binding 3: biases [n, k / 64] at at.biases.
-    biases: []f32,
+    /// Binding 2: scales [n, k / 64] at at.scales, bf16 bits.
+    scales: []u16,
+    /// Binding 3: biases [n, k / 64] at at.biases, bf16 bits.
+    biases: []u16,
     /// Binding 4 as it must be uploaded: every element poisoned; outputs [m, n] land at at.out.
     out: []f32,
     want: []f64,
@@ -114,12 +92,12 @@ pub const Fixture = struct {
         const w = try poisoned(a, u32, at.w, words);
         errdefer a.free(w);
         q.words(w[at.w..][0..words]);
-        const scales = try poisoned(a, f32, at.scales, q.scales.len);
+        const scales = try poisoned(a, u16, at.scales, q.scales.len);
         errdefer a.free(scales);
-        for (scales[at.scales..][0..q.scales.len], q.scales) |*d, v| d.* = c.fromBf16(v);
-        const biases = try poisoned(a, f32, at.biases, q.biases.len);
+        for (scales[at.scales..][0..q.scales.len], q.scales) |*d, v| d.* = v;
+        const biases = try poisoned(a, u16, at.biases, q.biases.len);
         errdefer a.free(biases);
-        for (biases[at.biases..][0..q.biases.len], q.biases) |*d, v| d.* = c.fromBf16(v);
+        for (biases[at.biases..][0..q.biases.len], q.biases) |*d, v| d.* = v;
         const out = try poisoned(a, f32, at.out, s.rows * s.n);
         errdefer a.free(out);
         const want = try a.alloc(f64, s.rows * s.n);
@@ -133,7 +111,8 @@ pub const Fixture = struct {
 
     pub fn deinit(f: Fixture) void {
         f.q.deinit();
-        for ([_][]f32{ f.x, f.scales, f.biases, f.out }) |b| f.a.free(b);
+        for ([_][]f32{ f.x, f.out }) |b| f.a.free(b);
+        for ([_][]u16{ f.scales, f.biases }) |b| f.a.free(b);
         f.a.free(f.w);
         f.a.free(f.want);
         f.a.free(f.mag);
@@ -201,8 +180,11 @@ pub const Fixture = struct {
 };
 
 fn poisoned(a: std.mem.Allocator, comptime T: type, base: usize, len: usize) ![]T {
-    const buf = try a.alloc(T, base + len + tail);
-    @memset(buf, if (T == u32) 0xffff_ffff else @bitCast(poison));
+    // An odd u16 element count uploads 2 mod 4 bytes (bind() rejects it as Misaligned); one tail pad keeps it even.
+    const pad: usize = if (T == u16) (base + len + tail) & 1 else 0;
+    const buf = try a.alloc(T, base + len + tail + pad);
+    // u16 lanes take a distinct bf16-quiet-NaN sentinel (0x7fc0), not the truncated f32 poison.
+    @memset(buf, if (T == u32) 0xffff_ffff else if (T == u16) @as(u16, 0x7fc0) else @bitCast(poison));
     return buf;
 }
 
@@ -240,8 +222,8 @@ fn replay(f: Fixture, sums: Sums, got: []f32) void {
         var acc: f32 = 0;
         var half: f16 = 0;
         for (0..s.k) |i| {
-            const sc = f.scales[at.scales + j * groups + i / group];
-            const b = f.biases[at.biases + j * groups + i / group];
+            const sc: f32 = c.fromBf16(f.scales[at.scales + j * groups + i / group]);
+            const b: f32 = c.fromBf16(f.biases[at.biases + j * groups + i / group]);
             const word = f.w[at.w + j * s.k / 8 + i / 8];
             const q: f32 = @floatFromInt((word >> @intCast(4 * (i % 8))) & 0xf);
             const x = f.x[at.x + r * s.k + i];
@@ -305,6 +287,12 @@ test "vulkan qmm fixture: push constants carry MLX's routing, bases apart and on
     const g = try Fixture.init(testing.allocator, cases[1], 1);
     defer g.deinit();
     try testing.expectEqual(@as(u32, 4), g.groupCount());
+}
+
+test "vulkan qmm fixture: the binding-width control disagrees with a no-ACT_F32 build" {
+    // wrong_binding_bytes stands in for a shader that dropped -DACT_F32; the probe refuses before dispatch.
+    try testing.expect(!std.mem.eql(u32, &binding_bytes, &wrong_binding_bytes));
+    try testing.expectEqualSlices(u32, &.{ 4, 4, 2, 2, 4 }, &binding_bytes);
 }
 
 test "vulkan qmm fixture: Q4 words low nibble first, k / 8 words a row from the w base" {
@@ -408,7 +396,10 @@ test "vulkan qmm fixture: finite and repeatable for a seed; cancel mixes scale s
         defer f.deinit();
         const g = try Fixture.init(a, case, 5);
         defer g.deinit();
-        for ([_][2][]const f32{ .{ f.x, g.x }, .{ f.scales, g.scales }, .{ f.biases, g.biases }, .{ f.out, g.out } }) |p| {
+        for ([_][2][]const f32{ .{ f.x, g.x }, .{ f.out, g.out } }) |p| {
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(p[0]), std.mem.sliceAsBytes(p[1]));
+        }
+        for ([_][2][]const u16{ .{ f.scales, g.scales }, .{ f.biases, g.biases } }) |p| {
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(p[0]), std.mem.sliceAsBytes(p[1]));
         }
         try testing.expectEqualSlices(u32, f.w, g.w);
@@ -417,7 +408,7 @@ test "vulkan qmm fixture: finite and repeatable for a seed; cancel mixes scale s
     const f = try Fixture.init(a, cases[3], 5);
     defer f.deinit();
     var signs = [2]bool{ false, false };
-    for (f.scales[f.case.at.scales..][0..f.q.scales.len]) |v| signs[@intFromBool(v < 0)] = true;
+    for (f.scales[f.case.at.scales..][0..f.q.scales.len]) |v| signs[@intFromBool((v & 0x8000) != 0)] = true;
     try testing.expect(signs[0] and signs[1]);
     for (f.want, f.mag) |w, m| try testing.expect(@abs(w) * 8 < m);
 }

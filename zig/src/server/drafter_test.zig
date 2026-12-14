@@ -10,6 +10,17 @@ const repo = "z-lab/Qwen3.8-27B-DFlash2";
 const revision = "0123456789abcdef0123456789abcdef01234567";
 const cache_repo = "cache/models--z-lab--Qwen3.8-27B-DFlash2";
 
+test "serve drafter: mtp keyword selects only the Loop CUDA target" {
+    const selected = drafter.loopSelection("sensenova_loop", "cuda", "mtp", "target").?;
+    try t.expectEqualStrings("target", selected.dir.?);
+    try t.expectEqualStrings("mtp", selected.name.?);
+    try t.expect(drafter.loopSelection("sensenova_loop", "metal", "mtp", "target") == null);
+    try t.expect(drafter.loopSelection("qwen3_5", "cuda", "mtp", "target") == null);
+    try t.expect(drafter.loopSelection("sensenova_loop", "cuda", "none", "target").?.dir == null);
+    try t.expect(drafter.loopSelection("sensenova_loop", "cuda", null, "target").?.dir == null);
+    try t.expect(drafter.loopSelection("sensenova_loop", "cuda", "/explicit/head", "target") == null);
+}
+
 test "serve drafter: the shared table matches only its target family and complete shape" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -87,6 +98,44 @@ test "serve drafter: local cache hits pair, misses and unreadable configs stay p
     }
 }
 
+test "serve drafter: inkling2_loop auto-loads bundled drafter/ or dflash2/ sidecars and respects overrides" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "ink");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ink/config.json", .data = "{\"model_type\":\"inkling2_loop\"}" });
+    const pack = try std.fs.path.join(a, &.{ root, "ink" });
+    var env: std.process.Environ.Map = .init(a);
+    var problem: []const u8 = "";
+    try t.expect((try drafter.select(a, io, &env, pack, null, false, "metal", &problem)).?.dir == null);
+    try tmp.dir.createDirPath(io, "ink/dflash2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ink/dflash2/config.json", .data = "{\"dflash_config\":{}}" });
+    try t.expect((try drafter.select(a, io, &env, pack, null, false, "metal", &problem)).?.dir == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ink/dflash2/model.safetensors", .data = "" });
+    const df2 = (try drafter.select(a, io, &env, pack, null, false, "metal", &problem)).?;
+    try t.expect(df2.automatic);
+    try t.expectEqualStrings("dflash2", df2.name.?);
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ pack, "dflash2" }), df2.dir.?);
+    try tmp.dir.createDirPath(io, "ink/drafter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ink/drafter/config.json", .data = "{\"dflash_config\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ink/drafter/model.safetensors", .data = "" });
+    const dr = (try drafter.select(a, io, &env, pack, null, false, "metal", &problem)).?;
+    try t.expect(dr.automatic);
+    try t.expectEqualStrings("drafter", dr.name.?);
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ pack, "drafter" }), dr.dir.?);
+    try t.expect((try drafter.select(a, io, &env, pack, "none", false, "metal", &problem)).?.dir == null);
+    try t.expect((try drafter.select(a, io, &env, pack, null, true, "metal", &problem)).?.dir == null);
+    try t.expect((try drafter.select(a, io, &env, pack, null, false, "cuda", &problem)).?.dir == null);
+    try env.put("TF_INK_AUTO_DRAFTER", "0");
+    try t.expect((try drafter.select(a, io, &env, pack, null, false, "metal", &problem)).?.dir == null);
+    try env.put("TF_INK_AUTO_DRAFTER", "2");
+    try t.expectError(error.InvalidEnvironment, drafter.select(a, io, &env, pack, null, false, "metal", &problem));
+}
+
 const Fake = struct {
     const Mode = enum { opens, refuses, fails };
     var calls: u32 = 0;
@@ -140,4 +189,68 @@ test "serve drafter: a paired drafter that does not open leaves the target servi
     var problem: []const u8 = "";
     try t.expectError(error.DrafterFailed, drafter.openOrPlain(Fake.open, .{Fake.Mode.fails}, &named, false, &problem));
     try t.expectEqualStrings("d", named.drafter.?);
+}
+
+const Layout = enum { none, root, folder };
+
+/// A checkpoint folder under `root`'s `sub` with `config` and its tokenizer laid out as `layout`; its absolute path.
+fn folder(a: std.mem.Allocator, tmp: *std.testing.TmpDir, root: []const u8, sub: []const u8, config: []const u8, layout: Layout) ![]const u8 {
+    const io = t.io;
+    try tmp.dir.createDirPath(io, sub);
+    try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ sub, "config.json" }), .data = config });
+    switch (layout) {
+        .none => {},
+        .root => try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ sub, "tokenizer.json" }), .data = "{}" }),
+        .folder => {
+            try tmp.dir.createDirPath(io, try std.fs.path.join(a, &.{ sub, "tokenizer" }));
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ sub, "tokenizer", "tokenizer.json" }), .data = "{}" });
+        },
+    }
+    return std.fs.path.join(a, &.{ root, sub });
+}
+
+test "serve drafter: a DFlash2 drafter given as the model is refused in one line, naming a missing tokenizer" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const config = "{\"model_type\":\"qwen3\",\"dflash_config\":{\"block_size\":16}}";
+    const advice = "tensorfold pull TensorFold/Qwen3.8-27B-MLX-4bit, then tensorfold serve TensorFold/Qwen3.8-27B-MLX-4bit --drafter ";
+    for ([_]Layout{ .none, .root, .folder }, 0..) |layout, i| {
+        const dir = try folder(a, &tmp, root, try std.fmt.allocPrint(a, "{s}/snapshots/{d}", .{ cache_repo, i }), config, layout);
+        const missing = try std.fs.path.join(a, &.{ dir, "tokenizer", "tokenizer.json" });
+        // by its repo name, and by its cache path as a local folder
+        for ([_][]const u8{ repo, dir }) |model| {
+            const line = (try drafter.servedAsModel(a, t.io, model, dir)).?;
+            try t.expect(std.mem.indexOfScalar(u8, line, '\n') == null);
+            try t.expect(std.mem.indexOf(u8, line, try std.mem.concat(a, u8, &.{ advice, model })) != null);
+            try t.expectEqual(layout == .none, std.mem.indexOf(u8, line, missing) != null);
+        }
+    }
+    const other = try folder(a, &tmp, root, "elsewhere/my-drafter", config, .none);
+    const line = (try drafter.servedAsModel(a, t.io, other, other)).?;
+    try t.expect(std.mem.indexOf(u8, line, "tensorfold pull") == null);
+    try t.expect(std.mem.endsWith(u8, line, try std.mem.concat(a, u8, &.{ "serve the model it drafts for with --drafter ", other })));
+}
+
+test "serve drafter: a target folder in every tokenizer layout, or one without config.json, serves as before" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]Layout{ .none, .root, .folder }, 0..) |layout, i| {
+        const dir = try folder(a, &tmp, root, try std.fmt.allocPrint(a, "target{d}", .{i}), target_config, layout);
+        try t.expect(try drafter.servedAsModel(a, t.io, dir, dir) == null);
+    }
+    try tmp.dir.createDirPath(t.io, "bare");
+    try t.expect(try drafter.servedAsModel(a, t.io, "bare", try std.fs.path.join(a, &.{ root, "bare" })) == null);
+}
+
+test "serve drafter: serve refuses a drafter given as the model before its text and engine load" {
+    const main = @embedFile("main.zig");
+    try t.expect((std.mem.indexOf(u8, main, "drafter.servedAsModel(") orelse main.len) < std.mem.indexOf(u8, main, "startup.both(").?);
 }

@@ -3,7 +3,6 @@ const std = @import("std");
 const core = @import("core");
 const rig_ = @import("contract_rig.zig");
 const ref = @import("contract_inkling2_ops_ref.zig");
-const M = @import("contract_inkling2_model.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -18,25 +17,15 @@ pub const Form = enum { kv_static, kv_dynamic, attn, attn_boundary, mlp };
 /// What a registration reads: the site's output, or the states and the inputs it keeps (hist).
 pub const View = enum { out, state };
 
-/// The served kernel, or the control: every stream reading and writing slot 0's state.
-pub const Fault = enum { none, one_slot };
+/// The served kernel, or a control: all streams on slot 0's state, or each stream's inputs in the next one's history.
+pub const Fault = enum { none, one_slot, one_hist };
 
-fn model(mini: bool) M.Model {
-    return if (mini) M.mini else M.small;
+fn width(f: Form) usize {
+    return if (f == .kv_static or f == .kv_dynamic) ref.kv_width else ref.hidden;
 }
 
-fn width(f: Form, mini: bool) usize {
-    return if (f == .kv_static or f == .kv_dynamic) model(mini).kvWidth() else model(mini).hidden;
-}
-
-/// A residual site's input: o_proj's or the experts' fp32 sums, rounded to bf16 once summed over the ranks.
-fn residual(f: Form) bool {
-    return f == .attn or f == .attn_boundary or f == .mlp;
-}
-
-/// Rank partials of a site's input: Small's two at TP=2, Mini's one rank its own.
-fn parts(f: Form, mini: bool) usize {
-    return if (residual(f)) model(mini).ranks else 1;
+fn parts(f: Form) usize {
+    return if (f == .attn or f == .attn_boundary or f == .mlp) 2 else 1;
 }
 
 fn mode(f: Form) i32 {
@@ -60,27 +49,16 @@ const names = [5][2][]const u8{
     .{ "inkling2 ops tf_ink2_conv MLP site (rank partials, bf16(resid + bf16(y)))", "" },
 };
 
-/// Mini at one rank: its residual sites take one fp32 input, rounded to bf16.
-const mini_names = [5][2][]const u8{
-    names[0],
-    names[1],
-    .{ "inkling2 ops tf_ink2_conv attention site (one rank, base + bf16(y))", "inkling2 ops tf_ink2_conv attention site, states and kept inputs" },
-    names[3],
-    .{ "inkling2 ops tf_ink2_conv MLP site (one rank, bf16(resid + bf16(y)))", "" },
-};
-
 fn servedAt(comptime C: usize) []const c.Shape {
     return &.{ .{ .rows = 16, .n = C, .k = 1 }, .{ .rows = 1, .n = C, .k = 1 }, .{ .rows = 64, .n = C, .k = 4 }, .{ .rows = 128, .n = C, .k = 8 }, .{ .rows = 8, .n = C, .k = 8 }, .{ .rows = 2048, .n = C, .k = 1 } };
 }
 
 /// Rows of the call x the site's width x streams (each its rows, its state slot): decode, windows, prompt chunks.
-pub fn convSpec(f: Form, v: View, fault: Fault, mini: bool) c.Spec {
-    const kv_site = f == .kv_static or f == .kv_dynamic;
-    const served = if (mini) (if (kv_site) servedAt(M.mini.kvWidth()) else servedAt(M.mini.hidden)) else if (kv_site) servedAt(M.small.kvWidth()) else servedAt(M.small.hidden);
-    const at = @as(usize, @backingInt(f)) * 2 + @backingInt(v);
+pub fn convSpec(f: Form, v: View, fault: Fault, own_hist: bool, rewind_at: ?usize) c.Spec {
+    const served = if (width(f) == ref.kv_width) servedAt(ref.kv_width) else servedAt(ref.hidden);
     var s: c.Spec = .{
-        .name = if (mini) M.namedAt(&flat(mini_names), at, true) else names[@backingInt(f)][@backingInt(v)],
-        .accum = if (v == .state and parts(f, mini) == 1) .none else .f32, // a plain site keeps its inputs: no sums
+        .name = if (own_hist) "inkling2 ops tf_ink2_conv k/v static taps, states and inputs kept in each stream's history" else names[@backingInt(f)][@backingInt(v)],
+        .accum = if (v == .state and parts(f) == 1) .none else .f32, // a plain site keeps its inputs: no sums
         .depth = depth,
         .out = if (v == .out and mode(f) != 1) .bf16 else .f32,
         .in_place = v == .state,
@@ -88,15 +66,20 @@ pub fn convSpec(f: Form, v: View, fault: Fault, mini: bool) c.Spec {
         .served = served,
     };
     if (fault == .one_slot) {
-        s.name = M.named("control: inkling2 ops tf_ink2_conv k/v static taps, every stream on slot 0's state", mini);
+        s.name = "control: inkling2 ops tf_ink2_conv k/v static taps, every stream on slot 0's state";
+        s.served = served[2..4];
+        s.tiles = .{ .{}, .{}, .{} };
+    }
+    if (rewind_at) |at| s.name = if (at == 0)
+        "inkling2 ops tf_ink2_conv + tf_ink2_conv_rewind: bf16 inputs, reordered sparse slots, own histories, site at byte 0"
+    else
+        "inkling2 ops tf_ink2_conv + tf_ink2_conv_rewind: bf16 inputs, reordered sparse slots, own histories, a later site";
+    if (fault == .one_hist) {
+        s.name = "control: inkling2 ops tf_ink2_conv k/v static taps, each stream's inputs kept in the next stream's history";
         s.served = served[2..4];
         s.tiles = .{ .{}, .{}, .{} };
     }
     return s;
-}
-
-fn flat(t: [5][2][]const u8) [10][]const u8 {
-    return t[0] ++ t[1] ++ t[2] ++ t[3] ++ t[4];
 }
 
 /// One conv launch over `k` streams' rows: inputs uploaded, the states restored before every launch.
@@ -105,7 +88,6 @@ pub const Conv = struct {
     form: Form,
     view: View = .out,
     fault: Fault = .none,
-    mini: bool = false,
     shape: c.Shape = undefined,
     x: []f32 = &.{}, // [parts][rows][C]
     w: []u16 = &.{}, // static [C][4], dynamic [4][C]
@@ -114,13 +96,17 @@ pub const Conv = struct {
     resid: []f32 = &.{}, // [rows][C]: the MLP site's input
     state: []f32 = &.{}, // [slots][3][C]
     segs: [][4]i32 = &.{},
+    own_hist: bool = false, // each stream's inputs in its own history (ConvArgs.hists), streams' last first
+    rewind_at: ?usize = null, // own_hist with bf16 inputs on slots 2k, the site this many bytes in, then a rewind
+    xb: []u16 = &.{}, // x in bf16 (rewind_at)
     args: ops.ConvArgs = undefined,
+    rw: [3]u64 = @splat(0), // the rewind's site, its backup (the slot's state before the call), the stream's history
     streams: usize = 0,
 
     pub const sums = {};
 
     pub fn spec(self: *const Conv) c.Spec {
-        return convSpec(self.form, self.view, self.fault, self.mini);
+        return convSpec(self.form, self.view, self.fault, self.own_hist, self.rewind_at);
     }
 
     pub fn control(self: *const Conv) ?g.Gate {
@@ -128,28 +114,24 @@ pub const Conv = struct {
     }
 
     pub fn free(self: *Conv, a: std.mem.Allocator) void {
-        inline for (.{ "x", "w", "dyn", "base", "resid", "state", "segs" }) |f| {
+        inline for (.{ "x", "w", "dyn", "base", "resid", "state", "segs", "xb" }) |f| {
             a.free(@field(self, f));
             @field(self, f) = &.{};
         }
     }
 
-    /// The dynamic taps' heads: a rank's key heads.
-    fn dynHeads(self: *const Conv) usize {
-        return model(self.mini).kv;
-    }
+    const heads = 4;
 
     /// Values in [-2, 2); stress: products near 2^16 adding to 2^18 (fp16 overflows), partials near 2^17 cancelling.
     pub fn prepare(self: *Conv, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
-        const C = width(self.form, self.mini);
-        const heads = self.dynHeads();
+        const C = width(self.form);
         if (shape.rows == 0 or shape.n != C or shape.k == 0) return false;
         self.free(a);
         self.shape = shape;
         const rows = shape.rows;
-        const np = parts(self.form, self.mini);
+        const np = parts(self.form);
         const stress = fill == .stress;
-        const round = residual(self.form);
+        const round = np == 2;
         self.x = try a.alloc(f32, np * rows * C);
         for (0..rows * C) |i| {
             const v = if (stress) ref.int(rng, -256, 256) else rng.float(f32) * 4 - 2;
@@ -160,6 +142,13 @@ pub const Conv = struct {
             }
         }
         if (fill == .nonfinite) ref.plant(f32, self.x, @min(rows, 4), C, ref.asF32);
+        if (self.rewind_at != null) {
+            self.xb = try a.alloc(u16, rows * C);
+            for (self.xb, self.x) |*b, *v| {
+                b.* = c.toBf16(v.*);
+                v.* = c.fromBf16(b.*);
+            }
+        }
         self.w = try a.alloc(u16, 4 * C);
         for (self.w) |*v| v.* = c.toBf16(if (stress) ref.int(rng, 64, 255) * (if (rng.boolean()) @as(f32, -1) else 1) else rng.float(f32) * 2 - 1);
         self.dyn = try a.alloc(f32, rows * heads * 4);
@@ -168,21 +157,23 @@ pub const Conv = struct {
         self.resid = try ref.f32s(a, rng, rows * C, -4, 4);
         self.streams = @min(shape.k, rows); // a call has no more streams than rows (gate 4 keeps four rows)
         const ns = self.streams;
-        const slots = ns + 1;
+        if (self.fault == .one_hist and rows % ns != 0) return false; // the control's streams are equally long
+        const sparse = self.rewind_at != null;
+        const slots = if (sparse) 2 * ns + 1 else ns + 1;
         self.state = try a.alloc(f32, slots * 3 * C);
         for (self.state) |*v| v.* = if (stress) ref.int(rng, -256, 256) else rng.float(f32) * 4 - 2;
         if (round) for (self.state) |*v| {
             v.* = c.fromBf16(c.toBf16(v.*));
         };
-        // streams of uneven lengths (weights 1, 2, ...), each its own slot: stream i in slot k - i
+        // streams of uneven lengths (weights 1, 2, ...), each its own slot: stream i in slot k - i (sparse: 2(k - i))
         self.segs = try a.alloc([4]i32, ns);
         const run_segs = try a.dupe([4]i32, self.segs);
         defer a.free(run_segs);
         var row0: usize = 0;
         const tri = ns * (ns + 1) / 2;
         for (self.segs, run_segs, 0..) |*sg, *rs, i| {
-            const n = if (i + 1 == ns) rows - row0 else 1 + (rows - ns) * (i + 1) / tri;
-            sg.* = .{ @intCast(row0), @intCast(n), @intCast(ns - i), 0 };
+            const n = if (self.fault == .one_hist) rows / ns else if (i + 1 == ns) rows - row0 else 1 + (rows - ns) * (i + 1) / tri;
+            sg.* = .{ @intCast(row0), @intCast(n), @intCast(if (sparse) 2 * (ns - i) else ns - i), 0 };
             rs.* = sg.*;
             if (self.fault == .one_slot) rs[2] = 0; // the control's kernel only: the reference keeps each stream's slot
             row0 += n;
@@ -190,7 +181,8 @@ pub const Conv = struct {
         const out_bytes = rows * C * @as(usize, if (mode(self.form) == 1) 4 else 2);
         const mine = self.view == .out;
         self.args = .{
-            .x = try ref.input(rig, self.x),
+            .x = if (sparse) try ref.input(rig, self.xb) else try ref.input(rig, self.x),
+            .x_bf16 = @intFromBool(sparse),
             .state = 0,
             .w = try ref.input(rig, self.w),
             .dyn = if (self.form == .kv_dynamic) try ref.input(rig, self.dyn) else 0,
@@ -207,37 +199,67 @@ pub const Conv = struct {
             .state_stride = @intCast(3 * C),
             .parts = @intCast(np),
             .round_in = @intFromBool(round),
-            .heads = @intCast(heads),
+            .heads = heads,
             .c = @intCast(C),
             .rows = @intCast(rows),
             .mode = mode(self.form),
         };
         self.args.state = if (mine) try rig.scratch(self.state.len * 4) else try rig.output(self.state.len * 4);
         self.args.hist = if (mine) try rig.scratch(rows * C * 4) else try rig.output(rows * C * 4);
+        if (self.own_hist) {
+            // stream i's history at histRow(i), `off` bytes before the site (`hist`); the control: the next stream's
+            const off = self.rewind_at orelse 64;
+            var hists: [8]u64 = undefined;
+            for (self.segs, 0..) |_, i| {
+                const sg = self.segs[if (self.fault == .one_hist) (i + 1) % ns else i];
+                hists[i] = self.args.hist + self.histRow(sg) * C * 4 - off;
+            }
+            self.args.hists = try ref.input(rig, hists[0..ns]);
+            self.args.hist = off;
+            if (sparse) {
+                const last = self.segs[ns - 1];
+                const slot: usize = @intCast(last[2]);
+                const site = [1]ops.RewindSite{.{ .state = self.args.state, .hist = @intCast(off), .backup = 0, .c = @intCast(C) }};
+                self.rw = .{ try ref.input(rig, std.mem.sliceAsBytes(&site)), try ref.input(rig, self.state[slot * 3 * C ..][0 .. 3 * C]), hists[ns - 1] };
+            }
+        }
         return true;
+    }
+
+    /// The rewind variant: the last stream's window keeps its first half (at least one row fewer than it ran).
+    fn kept(self: *const Conv) usize {
+        return @as(usize, @intCast(self.segs[self.segs.len - 1][1])) / 2;
     }
 
     pub fn run(self: *Conv, rig: *rig_.Rig) !void {
         try ref.restore(rig, self.args.state, std.mem.sliceAsBytes(self.state));
         try ops.conv(self.kern, rig.s, self.args, self.streams);
+        if (self.rewind_at == null) return;
+        const slot: usize = @intCast(self.segs[self.segs.len - 1][2]);
+        try ops.rewind(self.kern, rig.s, self.rw[0], 1, width(self.form), self.rw[1], self.rw[2], slot, 0, self.kept());
     }
 
     pub fn count(self: *const Conv) usize {
-        const C = width(self.form, self.mini);
+        const C = width(self.form);
         return if (self.view == .out) self.shape.rows * C else self.state.len + self.shape.rows * C;
+    }
+
+    /// A stream's first row in its own history: the streams' histories laid out last stream first.
+    fn histRow(self: *const Conv, sg: [4]i32) usize {
+        return self.shape.rows - @as(usize, @intCast(sg[0])) - @as(usize, @intCast(sg[1]));
     }
 
     /// Row t's input at column col: the ranks' partials added in order, rounded to bf16 at the residual sites.
     fn input(self: *const Conv, s: Sums, t: usize, col: usize) Iv {
-        const C = width(self.form, self.mini);
+        const C = width(self.form);
         const rows = self.shape.rows;
         var x = Iv.of(self.x[t * C + col]);
-        if (parts(self.form, self.mini) == 2) x = step(s, x, Iv.of(self.x[(rows + t) * C + col]), false).bf() else if (residual(self.form)) x = x.bf();
+        if (parts(self.form) == 2) x = step(s, x, Iv.of(self.x[(rows + t) * C + col]), false).bf();
         return x;
     }
 
     pub fn solve(self: *const Conv, _: std.mem.Allocator, s: Sums, out: []Iv) !void {
-        const C = width(self.form, self.mini);
+        const C = width(self.form);
         const hist = out[if (self.view == .state) self.state.len else 0..];
         if (self.view == .state) for (out[0..self.state.len], self.state) |*o, v| {
             o.* = Iv.of(v);
@@ -249,8 +271,16 @@ pub const Conv = struct {
             var h = [3]Iv{ Iv.of(st[col]), Iv.of(st[C + col]), Iv.of(st[2 * C + col]) };
             for (r0..r0 + @as(usize, @intCast(sg[1]))) |t| {
                 const x = self.input(s, t, col);
-                if (self.view == .state) hist[t * C + col] = x else out[t * C + col] = self.y(s, t, col, h, x);
+                const ht = if (self.own_hist) self.histRow(sg) + t - r0 else t;
+                if (self.view == .state) hist[ht * C + col] = x else out[t * C + col] = self.y(s, t, col, h, x);
                 h = .{ h[1], h[2], x };
+            }
+            if (self.rewind_at != null and r0 + @as(usize, @intCast(sg[1])) == self.shape.rows) {
+                // the rewound slot: the last three of (its state before the call, its first kept() inputs)
+                for (0..3) |k| {
+                    const i = @as(isize, @intCast(self.kept())) - 3 + @as(isize, @intCast(k));
+                    h[k] = if (i < 0) Iv.of(st[@as(usize, @intCast(3 + i)) * C + col]) else self.input(s, r0 + @as(usize, @intCast(i)), col);
+                }
             }
             if (self.view == .state) for (h, 0..) |v, k| {
                 out[slot * 3 * C + k * C + col] = v;
@@ -259,16 +289,15 @@ pub const Conv = struct {
     }
 
     fn tap(self: *const Conv, k: usize, col: usize) Iv {
-        const C = width(self.form, self.mini);
+        const C = width(self.form);
         return Iv.of(ref.bf(self.w[if (self.form == .kv_dynamic) k * C + col else col * 4 + k]));
     }
 
     /// The site's output at row t from its three prior inputs h (oldest first) and x.
     fn y(self: *const Conv, s: Sums, t: usize, col: usize, h: [3]Iv, x: Iv) Iv {
-        const C = width(self.form, self.mini);
+        const C = width(self.form);
         var v: Iv = undefined;
         if (self.form == .kv_dynamic) {
-            const heads = self.dynHeads();
             const d = self.dyn[(t * heads + col / (C / heads)) * 4 ..][0..4];
             var w: [4]Iv = undefined;
             for (&w, 0..) |*wk, k| wk.* = self.tap(k, col).add(Iv.of(d[k]));
@@ -291,14 +320,10 @@ pub const Conv = struct {
     }
 };
 
-fn rewindServed(comptime C: usize) []const c.Shape {
-    return &.{ .{ .rows = 3, .n = C, .k = 0 }, .{ .rows = 1, .n = C, .k = 5 }, .{ .rows = 2, .n = C, .k = 0 }, .{ .rows = 4, .n = C, .k = 3 }, .{ .rows = 17, .n = C, .k = 5 }, .{ .rows = 128, .n = C, .k = 0 } };
-}
-
-/// Kept rows x the widest site x the slot's first row in hist: four sites, 512 and 4,608 wide (Mini: 1,024, 2,304).
-pub fn rewindSpec(long: bool, mini: bool) c.Spec {
-    const served = if (mini) rewindServed(M.mini.hidden) else rewindServed(M.small.hidden);
-    const name = if (long) M.named("control: inkling2 ops tf_ink2_conv_rewind keeping one row more", mini) else M.named("inkling2 ops tf_ink2_conv_rewind (a slot's states from its backup and kept rows)", mini);
+/// Kept rows x the widest site x the slot's first row in hist: four sites, two 512 wide and two 4,608.
+pub fn rewindSpec(long: bool) c.Spec {
+    const served = &[_]c.Shape{ .{ .rows = 3, .n = ref.hidden, .k = 0 }, .{ .rows = 1, .n = ref.hidden, .k = 5 }, .{ .rows = 2, .n = ref.hidden, .k = 0 }, .{ .rows = 4, .n = ref.hidden, .k = 3 }, .{ .rows = 17, .n = ref.hidden, .k = 5 }, .{ .rows = 128, .n = ref.hidden, .k = 0 } };
+    const name = if (long) "control: inkling2 ops tf_ink2_conv_rewind keeping one row more" else "inkling2 ops tf_ink2_conv_rewind (a slot's states from its backup and kept rows)";
     return .{ .name = name, .accum = .none, .depth = ref.noSums, .out = .raw, .in_place = true, .nan = .{ .stated = "a move: every bit copied, NaN payloads too" }, .served = if (long) served[0..2] else served };
 }
 
@@ -306,7 +331,6 @@ pub fn rewindSpec(long: bool, mini: bool) c.Spec {
 pub const Rewind = struct {
     kern: *const ops.Kernels,
     long: bool = false,
-    mini: bool = false,
     shape: c.Shape = undefined,
     hist: []f32 = &.{},
     backup: []f32 = &.{},
@@ -314,16 +338,12 @@ pub const Rewind = struct {
     dev: [3]u64 = @splat(0),
     out: [4]u64 = @splat(0),
 
-    /// The four sites' widths: k, v, attention's, the MLP's.
-    fn widths(self: *const Rewind) [4]usize {
-        const m = model(self.mini);
-        return .{ m.kvWidth(), m.kvWidth(), m.hidden, m.hidden };
-    }
+    const widths = [4]usize{ ref.kv_width, ref.kv_width, ref.hidden, ref.hidden };
     const slots = 3;
     const slot = 1;
 
     pub fn spec(self: *const Rewind) c.Spec {
-        return rewindSpec(self.long, self.mini);
+        return rewindSpec(self.long);
     }
 
     pub fn control(self: *const Rewind) ?g.Gate {
@@ -344,13 +364,12 @@ pub const Rewind = struct {
     }
 
     pub fn prepare(self: *Rewind, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
-        if (shape.rows == 0 or shape.n != model(self.mini).hidden) return false;
+        if (shape.rows == 0 or shape.n != ref.hidden) return false;
         self.free(a);
         self.shape = shape;
         const hr = self.histRows();
         var total: usize = 0;
-        const ws = self.widths();
-        for (ws) |w| total += w;
+        for (widths) |w| total += w;
         self.hist = try ref.f32s(a, rng, hr * total, -4, 4);
         self.backup = try ref.f32s(a, rng, 3 * total, -4, 4);
         if (fill == .nonfinite) {
@@ -360,7 +379,7 @@ pub const Rewind = struct {
         var sites: [4]ops.RewindSite = undefined;
         var h_off: usize = 0;
         var b_off: usize = 0;
-        for (&sites, &self.states, &self.out, ws) |*st, *s, *o, w| {
+        for (&sites, &self.states, &self.out, widths) |*st, *s, *o, w| {
             s.* = try ref.f32s(a, rng, slots * 3 * w, -4, 4);
             o.* = try rig.output(s.len * 4);
             st.* = .{ .state = o.*, .hist = @intCast(h_off * 4), .backup = @intCast(b_off * 4), .c = @intCast(w) };
@@ -374,7 +393,7 @@ pub const Rewind = struct {
     pub fn run(self: *Rewind, rig: *rig_.Rig) !void {
         for (self.states, self.out) |s, o| try ref.restore(rig, o, std.mem.sliceAsBytes(s));
         const n = self.shape.rows + @intFromBool(self.long);
-        try ops.rewind(self.kern, rig.s, self.dev[0], 4, model(self.mini).hidden, self.dev[1], self.dev[2], slot, self.shape.k, n);
+        try ops.rewind(self.kern, rig.s, self.dev[0], 4, ref.hidden, self.dev[1], self.dev[2], slot, self.shape.k, n);
     }
 
     pub fn count(self: *const Rewind) usize {
@@ -390,7 +409,7 @@ pub const Rewind = struct {
         var at: usize = 0;
         var h_off: usize = 0;
         var b_off: usize = 0;
-        for (self.states, self.widths(), 0..) |s, w, site| {
+        for (self.states, widths, 0..) |s, w, site| {
             for (s, 0..) |old, e| {
                 const sl = e / (3 * w);
                 const k = e / w % 3;

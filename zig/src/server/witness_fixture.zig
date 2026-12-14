@@ -18,12 +18,15 @@ const Facts = api.execution_witness.Facts;
 /// A fake engine: one token a reply; its hook (when `hooked`) attests `facts`.
 pub const Engine = struct {
     hooked: bool = true,
+    drafter: bool = false,
     facts: Facts = .{ .known = .{ .path = "test/fake", .digest = @splat(7) } },
     calls: std.atomic.Value(u32) = .init(0),
     /// A witness whose epoch moves inside submit, as a reload between admission and the end would move it.
     bump: ?*witness.State = null,
     /// How many times the server began the hook's own hashing.
     begins: std.atomic.Value(u32) = .init(0),
+    /// A reply that fails after its token, with this message (the engine's own words, which may quote the request).
+    fail_message: ?[]const u8 = null,
 
     pub fn engine(e: *Engine) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -33,7 +36,7 @@ pub const Engine = struct {
     }
     fn info(ptr: *anyopaque) api.Info {
         const e = cast(ptr);
-        return .{ .context_window = 4096, .witness = if (e.hooked) .{ .ctx = e, .read = read, .begin = begin } else null };
+        return .{ .context_window = 4096, .witness = if (e.hooked) .{ .ctx = e, .read = read, .begin = begin, .drafter = e.drafter } else null };
     }
     fn begin(ptr: *anyopaque) void {
         _ = cast(ptr).begins.fetchAdd(1, .monotonic);
@@ -46,6 +49,7 @@ pub const Engine = struct {
         if (cast(ptr).bump) |s| s.bump(info(ptr));
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
+        if (cast(ptr).fail_message) |m| return sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = m } });
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
     }
     fn cancel(_: *anyopaque, _: api.Id) void {}
@@ -134,7 +138,7 @@ pub const Harness = struct {
     model: model_text.Text = ByteText.model(),
 
     pub fn start(h: *Harness, engine: *Engine, keys: ?*auth.Store, checkpoint: ?*Checkpoint, args: cli.Args) !void {
-        h.srv = try server.Server.init(t.allocator, t.io, engine.engine(), h.model, .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false, .keep_warm_s = 0 }, keys);
+        h.srv = try server.Server.init(t.allocator, t.io, engine.engine(), h.model, .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false, .keep_warm_s = 0, .confidential = args.confidential }, keys);
         errdefer h.srv.deinit();
         errdefer if (h.binary) |b| b.close(t.io);
         errdefer if (h.text) |x| x.deinit();

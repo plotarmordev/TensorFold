@@ -40,7 +40,7 @@ test "TFQ3 check: nonmoe.tffpw's valid control passes and each bad header, secti
     try t.expectEqual(@as(usize, 1), ok.count);
     try t.expectEqual(nm_scales, ok.scales.off);
     try t.expectError(error.Tfq3Truncated, check.nonMoe(buf[0..32]));
-    // E326's witness: a 64-byte file whose one record sits at 16384
+    // Regression witness: a 64-byte file whose one record sits at 16384
     var short = h;
     short.off_meta = 16384;
     try t.expectError(error.Tfq3Truncated, check.nonMoe(nonMoeBytes(buf, short, m)[0..64]));
@@ -123,12 +123,12 @@ test "TFQ3 check: a layer file's valid control passes and each bad index, width,
     five.b_bits = 5; // 5-bit extents overrun a 4-bit stream: refused, not read
     try t.expectError(error.Tfq3Truncated, check.layer(layerBytes(buf, h, five), lw));
     var want7 = lw;
-    want7.layer = 7; // E326: layer_07.tffpw holding layer 3's header
+    want7.layer = 7; // Regression: layer_07.tffpw holding layer 3's header
     try t.expectError(error.Tfq3Layer, check.layer(layerBytes(buf, h, e), want7));
     var more = lw;
     more.experts = 2;
     try t.expectError(error.Tfq3Layer, check.layer(layerBytes(buf, h, e), more));
-    // E326's witness: a 144-byte layer file with one expert's record at 16384
+    // Regression witness: a 144-byte layer file with one expert's record at 16384
     try t.expectError(error.Tfq3Truncated, check.layer(layerBytes(buf, h, e)[0..144], lw));
     const Case = struct { anyerror, check.LayerHeader, check.ExpertMeta };
     var cases: [10]Case = undefined;
@@ -218,7 +218,7 @@ test "TFQ3 check: dense GLU fuses only when up's words, scales and table follow 
     up.s_off = (n / 128) * (k / 128) * 2;
     try t.expect(check.gluContiguous(gate, up, n, k));
     var gap = up;
-    gap.w_off += 4096 * 4; // E326's witness: a 4096-word gap after gate
+    gap.w_off += 4096 * 4; // Regression witness: a 4096-word gap after gate
     try t.expect(!check.gluContiguous(gate, gap, n, k));
     var scale = up;
     scale.s_off += 2;
@@ -249,6 +249,13 @@ test "TFQ3 check: a record serves a tensor only whole and at the model's shape" 
     try t.expectError(error.Tfq3RecordShape, check.recordFits(154880, 2048, 0, 154880, 154880, 4096));
     try t.expectError(error.Tfq3RecordSlice, check.recordFits(154880, 4096, 77440, 77440, 154880, 4096)); // TP2 rank 1's head
     try t.expectError(error.Tfq3RecordSlice, check.recordFits(154880, 4096, 0, 77440, 154880, 4096));
+
+    try check.recordSliceFits(154880, 4096, 0, 77440, 154880, 4096);
+    try check.recordSliceFits(154880, 4096, 77440, 77440, 154880, 4096);
+    try check.recordSliceFits(12288, 4096, 3072, 3072, 12288, 4096);
+    try t.expectError(error.Tfq3RecordSlice, check.recordSliceFits(12288, 4096, 64, 3072, 12288, 4096));
+    try t.expectError(error.Tfq3RecordSlice, check.recordSliceFits(12288, 4096, 0, 192, 12288, 4096));
+    try t.expectError(error.Tfq3RecordShape, check.recordSliceFits(12288, 4096, 0, 3072, 12288, 2048));
 }
 
 test "TFQ3 check: a 4-bit record's words start on the 16 bytes the kernels' uint4 loads read" {
@@ -285,5 +292,36 @@ test "TFQ3 check: a 4-bit record's words start on the 16 bytes the kernels' uint
     const buf5 = try layerFile(gpa, 5, &h5, &e5);
     defer gpa.free(buf5);
     e5.gate_word_off = 1;
+    e5.up_word_off = 1; // one exact copy of gate's words, so no projection overlaps another
     _ = try check.layer(layerBytes(buf5, h5, e5), lw);
+}
+
+test "TFQ3 check: experts' projections or dense records on partly the same words are refused; an exact copy stays" {
+    var h: check.LayerHeader = undefined;
+    var e: check.ExpertMeta = undefined;
+    const bytes = try layerFile(t.allocator, 4, &h, &e);
+    defer t.allocator.free(bytes);
+    _ = try check.layer(layerBytes(bytes, h, e), lw);
+    const words: usize = 2048 * 4096 * 4 / 32;
+    var copy = e;
+    copy.up_word_off = 0; // up an exact copy of gate's words
+    _ = try check.layer(layerBytes(bytes, h, copy), lw);
+    var half = e;
+    half.up_word_off = words / 2;
+    try t.expectError(error.Tfq3SharedRange, check.layer(layerBytes(bytes, h, half), lw));
+
+    const nm = try t.allocator.alloc(u8, nm_weights + 2 * 2048 * 4);
+    defer t.allocator.free(nm);
+    @memset(nm, 0);
+    const nh: check.NonMoeHeader = .{ .magic = check.magic_nonmoe, .version = check.format_version, .num_tensors = 2, .pad0 = 0, .off_meta = 128, .off_scales = nm_scales, .off_weights = nm_weights, .total_scale_halfs = 2, .total_weight_words = 2 * 2048, .pad1 = 0 };
+    @memcpy(nm[0..@sizeOf(check.NonMoeHeader)], std.mem.asBytes(&nh));
+    const a = nmMeta("lm_head", 128, 128, 4);
+    var b = a;
+    for ([_]u64{ 2048, 0, 1024 }, [_]bool{ true, true, false }) |word_off, ok| {
+        b.word_off = word_off;
+        b.sc_off = if (word_off == 2048) 1 else 0;
+        @memcpy(nm[128..][0..@sizeOf(check.NonMoeTensorMeta)], std.mem.asBytes(&a));
+        @memcpy(nm[256..][0..@sizeOf(check.NonMoeTensorMeta)], std.mem.asBytes(&b));
+        if (ok) _ = try check.nonMoe(nm) else try t.expectError(error.Tfq3SharedRange, check.nonMoe(nm));
+    }
 }

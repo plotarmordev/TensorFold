@@ -1,21 +1,17 @@
-//! Inkling 2's shape from config.json: Small (inkling2) and the looped Mini (inkling2_loop); other layouts refused.
+//! Inkling 2 Small and Mini shapes from config.json, refusing every layout the engine does not run.
 const std = @import("std");
-const modelopt = @import("modelopt");
 
-/// The most backbone layers the plan tables hold (Inkling 2 Small has 48, Mini 24).
+/// The most backbone layers the plan tables hold (Inkling 2 Small has 48).
 pub const max_layers = 128;
 
-/// The most layer visits a token makes (Mini: 24 layers, layers 6..17 three times, so 48).
-pub const max_visits = 256;
-
-/// The widest gate rank the loop kernels hold (loop.cu kMaxRank; Mini's gate_rank is 64).
-pub const max_gate_rank = 128;
+/// The most scheduled layer visits the visit-plan table holds.
+pub const max_visits = max_layers * 8;
 
 /// The attention kernels' fixed widths (attention.cu and the Metal attention shaders).
 pub const head_dim = 128;
 pub const d_rel = 16;
 
-/// The most finished attention-residual blocks a residual mix reads (ops.cu and loop.cu; Small makes 8, Mini 4).
+/// The most finished attention-residual blocks a residual mix reads (ops.cu and loop_math.cu; Small makes 8, Mini 4).
 pub const max_blocks = 8;
 
 /// Every sixth layer attends over the whole context; the reference derives its layer types the same way.
@@ -51,9 +47,13 @@ pub const Why = struct {
 /// One attention geometry: sliding layers read the `swa_*` keys, global layers the plain ones.
 pub const Heads = struct { q: u32, kv: u32, dim: u32 };
 
-/// loop_config: layers [start, end) run `passes` times; passes after the first restart from the core's entry state
-/// and take gated messages (rank `rank`) from the pass before.
-pub const Loop = struct { start: u32, end: u32, passes: u32, rank: u32 };
+/// The fixed loop schedule: all layers once, then only the core on each later pass.
+pub const Loop = struct {
+    core_start: u32, // inclusive physical layer id
+    core_end: u32, // exclusive physical layer id
+    passes: u32,
+    gate_rank: u32,
+};
 
 pub const Text = struct {
     hidden: u32,
@@ -79,12 +79,12 @@ pub const Text = struct {
     up_cap: f32,
     logit_cap: f32,
     max_context: u32,
-    loop: ?Loop = null, // inkling2_loop only
+    loop: ?Loop,
 
-    /// Layer visits a token makes: every layer once, the core's layers once a pass.
-    pub fn visits(c: *const Text) u32 {
+    /// The number of scheduled layer visits; a drafter target equal to this is the final norm.
+    pub fn visitCount(c: *const Text) u32 {
         const l = c.loop orelse return c.layers;
-        return c.layers + (l.passes - 1) * (l.end - l.start);
+        return c.layers + (l.passes - 1) * (l.core_end - l.core_start);
     }
 
     pub fn heads(c: *const Text, i: u32) Heads {
@@ -97,7 +97,7 @@ pub const Text = struct {
     }
 };
 
-/// The draft head's shape (mtp_config); taps are layer visits (`Text.visits()`: the output after the final norm).
+/// The draft head's shape (mtp_config); target taps are visit ids, with `visitCount` meaning the final norm.
 pub const Mtp = struct {
     layers: u32,
     q_heads: u32,
@@ -126,12 +126,16 @@ pub const Vision = struct {
     eps: f32, // layer_norm_eps
 };
 
+/// Checkpoint quantization declared by config.json: ModelOpt NVFP4, EXL3 pack, or MLX 4-bit affine g64.
+pub const Quant = enum { modelopt_nvfp4, exl3_kortexa_v1, exl3_mini_v1, mlx_affine4 };
+
 pub const Config = struct {
     text: Text,
     vision: Vision,
     mtp: ?Mtp,
     eos: u32,
     image_token: u32,
+    quant: Quant = .modelopt_nvfp4,
 };
 
 fn get(o: std.json.ObjectMap, key: []const u8, why: *Why) !std.json.Value {
@@ -231,7 +235,31 @@ fn layerTypes(o: std.json.ObjectMap, layers: u32, why: *Why) !void {
     }
 }
 
-fn parseText(o: std.json.ObjectMap, looped: bool, why: *Why) !Text {
+fn parseLoop(o: std.json.ObjectMap, layers: u32, block: u32, why: *Why) !Loop {
+    const l: Loop = .{
+        .core_start = try index(o, "core_start", why),
+        .core_end = try int(o, "core_end", why),
+        .passes = try int(o, "num_passes", why),
+        .gate_rank = try int(o, "gate_rank", why),
+    };
+    try fixed(o, "is_varloop", false, why);
+    if (l.core_start == 0 or l.core_start >= l.core_end or l.core_end > layers) {
+        why.set("loop_config core range {d}..{d} must start after layer 0, be nonempty and fit inside the {d} physical layers", .{ l.core_start, l.core_end, layers });
+        return error.Layout;
+    }
+    if (l.core_start % block != 0 or l.core_end % block != 0 or l.core_start != block or l.core_end + block != layers) {
+        why.set("loop_config core_start and core_end must be multiples of the {d}-layer attention-residual block, leaving its first and last blocks outside the loop", .{block});
+        return error.Layout;
+    }
+    const visits = @as(u64, layers) + @as(u64, l.passes - 1) * @as(u64, l.core_end - l.core_start);
+    if (visits > max_visits) {
+        why.set("loop_config makes {d} layer visits: the plan tables hold {d}", .{ visits, max_visits });
+        return error.Layout;
+    }
+    return l;
+}
+
+fn parseText(o: std.json.ObjectMap, why: *Why) !Text {
     var t: Text = undefined;
     t.loop = null;
     t.hidden = try int(o, "hidden_size", why);
@@ -273,6 +301,7 @@ fn parseText(o: std.json.ObjectMap, looped: bool, why: *Why) !Text {
         why.set("d_rel {d} is not {d}, the attention kernels' width", .{ t.d_rel, d_rel });
         return error.Unsupported;
     }
+
     if (try int(o, "sconv_kernel_size", why) != conv_taps) {
         why.set("sconv_kernel_size must be {d}: the checkpoint's published short convolutions", .{conv_taps});
         return error.Unsupported;
@@ -309,47 +338,8 @@ fn parseText(o: std.json.ObjectMap, looped: bool, why: *Why) !Text {
         return error.Unsupported;
     };
     try layerTypes(o, t.layers, why);
-    t.loop = null;
-    if (looped) {
-        try fixed(o, "attn_res_normalize_values", true, why);
-        t.loop = try parseLoop(try object(o, "loop_config", why), &t, why);
-    } else if (o.get("loop_config") != null) {
-        why.set("loop_config needs model_type inkling2_loop", .{});
-        return error.Unsupported;
-    }
+    if (o.get("loop_config")) |_| t.loop = try parseLoop(try object(o, "loop_config", why), t.layers, t.block, why);
     return t;
-}
-
-/// loop_config: a fixed pass count (is_varloop refused) over a core of whole attention-residual blocks.
-fn parseLoop(o: std.json.ObjectMap, t: *const Text, why: *Why) !Loop {
-    if (o.get("is_varloop")) |v| if (v != .bool or v.bool) {
-        why.set("loop_config.is_varloop must be false: the engine runs a fixed number of passes", .{});
-        return error.Unsupported;
-    };
-    const l: Loop = .{
-        .start = try index(o, "core_start", why),
-        .end = try index(o, "core_end", why),
-        .passes = try int(o, "num_passes", why),
-        .rank = try int(o, "gate_rank", why),
-    };
-    if (l.start == 0 or l.start >= l.end or l.end > t.layers) {
-        why.set("loop_config core range {d}..{d} must start after layer 0, be nonempty and fit inside the {d} physical layers; bounds outside the backbone's first and last blocks are not whole blocks of {d}", .{ l.start, l.end, t.layers, t.block });
-        return error.Layout;
-    }
-    if (l.start % t.block != 0 or l.end % t.block != 0 or l.start != t.block or l.end + t.block != t.layers) {
-        why.set("loop_config core_start and core_end must be multiples of the {d}-layer attention-residual block, not whole blocks of {d} outside its first and last blocks", .{ t.block, t.block });
-        return error.Layout;
-    }
-    if (l.passes < 2 or l.rank > max_gate_rank) {
-        why.set("loop_config: num_passes {d} must be at least 2 and gate_rank {d} at most {d}", .{ l.passes, l.rank, max_gate_rank });
-        return error.Layout;
-    }
-    const visits = @as(u64, t.layers) + @as(u64, l.passes - 1) * (l.end - l.start);
-    if (visits > max_visits) {
-        why.set("{d} layer visits: the plan tables hold {d}", .{ visits, max_visits });
-        return error.Layout;
-    }
-    return l;
 }
 
 fn parseVision(o: std.json.ObjectMap, text_hidden: u32, why: *Why) !Vision {
@@ -400,12 +390,8 @@ fn parseMtp(o: std.json.ObjectMap, t: *const Text, why: *Why) !Mtp {
         m.local[@intCast(e.integer)] = true;
     }
     for (taps.array.items) |e| {
-        if (e != .integer or e.integer < 0 or e.integer > t.visits()) {
+        if (e != .integer or e.integer < 0 or e.integer > t.visitCount()) {
             why.set("mtp_config's target_layer_ids names a layer the backbone does not have", .{});
-            return error.Layout;
-        }
-        if (t.loop != null and m.taps_n > 0 and e.integer <= m.taps[m.taps_n - 1]) {
-            why.set("mtp_config's target_layer_ids must rise: they name visits in run order", .{});
             return error.Layout;
         }
         m.taps[m.taps_n] = @intCast(e.integer);
@@ -414,21 +400,99 @@ fn parseMtp(o: std.json.ObjectMap, t: *const Text, why: *Why) !Mtp {
     return m;
 }
 
-/// A quantization_config must be ModelOpt NVFP4 (core.modelopt); each layer's expert format is its tensors' dtype.
-fn quantization(gpa: std.mem.Allocator, o: std.json.ObjectMap, json: []const u8, why: *Why) !void {
-    const v = o.get("quantization_config") orelse return;
-    if (v != .object) {
-        why.set("quantization_config is not an object", .{});
+fn parseMlxAffine4(q: std.json.ObjectMap, key: []const u8, small: bool, why: *Why) !Quant {
+    if (small) {
+        why.set("{s}: MLX 4-bit affine group-64 is admitted for Inkling 2 Mini only", .{key});
         return error.Quant;
     }
-    var core_why: modelopt.Why = .{};
-    modelopt.admitByTensors(gpa, json, &core_why) catch |e| switch (e) {
-        error.NotModelOpt, error.UnsupportedQuant => {
-            why.set("quantization_config: the loader reads ModelOpt NVFP4 experts (MXFP8 layers follow from their tensors): {s}", .{core_why.text()});
+    const mode = text(q, "mode") orelse "";
+    if (!std.mem.eql(u8, mode, "affine")) {
+        why.set("{s}: mode must be \"affine\" for Inkling 2 Mini MLX affine4", .{key});
+        return error.Quant;
+    }
+    const bits = q.get("bits");
+    if (bits == null or bits.? != .integer or bits.?.integer != 4) {
+        why.set("{s}: bits must be 4 for Inkling 2 Mini MLX affine4", .{key});
+        return error.Quant;
+    }
+    const group = q.get("group_size");
+    if (group == null or group.? != .integer or group.?.integer != 64) {
+        why.set("{s}: group_size must be 64 for Inkling 2 Mini MLX affine4", .{key});
+        return error.Quant;
+    }
+    return .mlx_affine4;
+}
+
+fn hasAnyMlxField(q: std.json.ObjectMap) bool {
+    return q.get("mode") != null or q.get("bits") != null or q.get("group_size") != null;
+}
+
+/// Quantization in config.json: official ModelOpt NVFP4, EXL3 pack, or Mini's MLX 4-bit affine g64 pack.
+fn quantization(o: std.json.ObjectMap, small: bool, why: *Why) !Quant {
+    if (o.get("quantization")) |qv| {
+        if (qv != .object) {
+            why.set("quantization is not an object", .{});
             return error.Quant;
-        },
-        else => return e,
+        }
+        if (qv.object.get("quant_method") != null or !hasAnyMlxField(qv.object)) {
+            why.set("quantization: expected MLX affine fields (mode, bits, group_size) without quant_method", .{});
+            return error.Quant;
+        }
+        if (o.get("quantization_config")) |qcv| {
+            if (qcv != .object) {
+                why.set("quantization_config is not an object", .{});
+                return error.Quant;
+            }
+            if (qcv.object.get("quant_method") != null) {
+                why.set("quantization_config: quant_method cannot be mixed with MLX quantization", .{});
+                return error.Quant;
+            }
+            _ = try parseMlxAffine4(qcv.object, "quantization_config", small, why);
+        }
+        return try parseMlxAffine4(qv.object, "quantization", small, why);
+    }
+    const v = o.get("quantization_config") orelse return .modelopt_nvfp4;
+    const q = if (v == .object) v.object else {
+        why.set("quantization_config is not an object", .{});
+        return error.Quant;
     };
+    if (q.get("quant_method") == null) {
+        if (!hasAnyMlxField(q)) {
+            why.set("quantization_config: missing quant_method or MLX affine fields", .{});
+            return error.Quant;
+        }
+        return parseMlxAffine4(q, "quantization_config", small, why);
+    }
+    const method = text(q, "quant_method") orelse "";
+    if (std.ascii.eqlIgnoreCase(method, "exl3")) {
+        const fmt = text(q, "format") orelse "";
+        if (std.mem.eql(u8, fmt, "kortexa-inkling2-exl3-v1")) {
+            if (!small) {
+                why.set("quantization_config: kortexa-inkling2-exl3-v1 is admitted for Inkling 2 Small only", .{});
+                return error.Quant;
+            }
+            return .exl3_kortexa_v1;
+        }
+        if (!small and (fmt.len == 0 or std.mem.eql(u8, fmt, "inkling2-mini-exl3-v1") or std.mem.eql(u8, fmt, "inkling2-mini-exl3-v2"))) {
+            return .exl3_mini_v1;
+        }
+        if (!small) {
+            why.set("quantization_config: Inkling 2 Mini EXL3 format must be inkling2-mini-exl3-v1 or inkling2-mini-exl3-v2", .{});
+            return error.Quant;
+        }
+        why.set("quantization_config: EXL3 format must be kortexa-inkling2-exl3-v1", .{});
+        return error.Quant;
+    }
+    const is_mxfp8 = std.ascii.eqlIgnoreCase(method, "fp8") and
+        std.ascii.eqlIgnoreCase(text(q, "scale_fmt") orelse "", "ue8m0");
+    const ok = is_mxfp8 or (std.ascii.eqlIgnoreCase(method, "modelopt") and
+        std.ascii.eqlIgnoreCase(text(q, "quant_algo") orelse "", "NVFP4"));
+    if (!ok) {
+        why.set("quantization_config: the loader reads ModelOpt NVFP4 or MXFP8 fp8/ue8m0 experts", .{});
+        return error.Quant;
+    }
+    // Per-layer NVFP4 vs MXFP8 expert precision is detected from w13_weight tensor dtypes in names.precisions.
+    return .modelopt_nvfp4;
 }
 
 /// config.json as the reference (configuration_inkling2.py) and the checkpoint read it; a refusal is in `why`.
@@ -444,18 +508,26 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
     }
     const o = parsed.value.object;
     const arch = o.get("architectures");
-    const one = arch != null and arch.? == .array and arch.?.array.items.len == 1 and arch.?.array.items[0] == .string;
-    const name = if (one) arch.?.array.items[0].string else "";
-    const kind = text(o, "model_type") orelse "";
-    const small = std.mem.eql(u8, name, "Inkling2ForConditionalGeneration") and std.mem.eql(u8, kind, "inkling2");
-    const looped = std.mem.eql(u8, name, "Inkling2LoopForConditionalGeneration") and std.mem.eql(u8, kind, "inkling2_loop");
+    const arch_ok = arch != null and arch.? == .array and arch.?.array.items.len == 1 and arch.?.array.items[0] == .string;
+    const arch_name: []const u8 = if (arch_ok) arch.?.array.items[0].string else "";
+    const model_name = text(o, "model_type") orelse "";
+    const small = std.mem.eql(u8, arch_name, "Inkling2ForConditionalGeneration") and std.mem.eql(u8, model_name, "inkling2");
+    const looped = std.mem.eql(u8, arch_name, "Inkling2LoopForConditionalGeneration") and std.mem.eql(u8, model_name, "inkling2_loop");
     if (!small and !looped) {
-        why.set("not an Inkling 2 checkpoint: model_type and architectures must match Inkling2ForConditionalGeneration (inkling2) or Inkling2LoopForConditionalGeneration (inkling2_loop)", .{});
+        why.set("not an Inkling 2 checkpoint: Small or Mini model_type and architectures must match", .{});
         return error.NotInkling2;
     }
     try fixed(o, "tie_word_embeddings", false, why);
-    try quantization(gpa, o, json, why);
-    const t = try parseText(try object(o, "text_config", why), looped, why);
+    const quant = try quantization(o, small, why);
+    const t = try parseText(try object(o, "text_config", why), why);
+    if (looped and t.loop == null) {
+        why.set("inkling2_loop requires text_config.loop_config", .{});
+        return error.BadConfig;
+    }
+    if (small and t.loop != null) {
+        why.set("loop_config requires the inkling2_loop model and architecture", .{});
+        return error.Unsupported;
+    }
     const eos = try int(o, "eos_token_id", why);
     if (eos >= t.vocab) {
         why.set("eos_token_id is not a token of the {d}-token vocabulary", .{t.vocab});
@@ -469,5 +541,6 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8, why: *Why) !Config {
         .mtp = mtp,
         .eos = eos,
         .image_token = image,
+        .quant = quant,
     };
 }

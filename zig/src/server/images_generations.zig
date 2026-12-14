@@ -33,10 +33,12 @@ const default_guidance: f32 = 3;
 const default_seed: u64 = 42;
 
 /// The body fields this route answers; `quality` and every other key are refused by name.
-const served_fields = [_][]const u8{ "model", "prompt", "n", "size", "response_format", "negative_prompt", "seed", "steps", "guidance", "stream", "preview_interval" };
+const served_fields = [_][]const u8{ "model", "prompt", "n", "size", "response_format", "negative_prompt", "seed", "steps", "guidance", "stream", "preview_interval", "loras" };
+/// The most runtime LoRAs one request stacks.
+const max_loras = 8;
 
 /// One checked request: exactly what the engine's image host needs.
-const Plan = struct {
+pub const Plan = struct {
     prompt: []const u32,
     negative: []const u32,
     width: u16,
@@ -47,7 +49,39 @@ const Plan = struct {
     count: u8,
     stream: bool,
     preview_interval: u32,
+    loras: []const api.LoraPick = &.{},
 };
+
+/// `loras`: a list of adapter names, or of {"name": ..., "scale": ...} (scale 1 when left out).
+fn lorasOf(cx: *Cx, cap: api.ImageInfo, raw: Value) errors.Refused![]const api.LoraPick {
+    const v = raw.field("loras") orelse return &.{};
+    if (!cap.loras) return cx.refuse("loras is not supported by this image engine");
+    const message = "loras must be a list of adapter names or of {\"name\": ..., \"scale\": ...} objects";
+    if (v != .array) return cx.refuse(message);
+    if (v.array.len > max_loras) return cx.fail(.request, "loras takes at most {d} adapters", .{max_loras});
+    const out = try cx.a.alloc(api.LoraPick, v.array.len);
+    for (v.array, out) |item, *pick| {
+        switch (item) {
+            .string => |s| pick.* = .{ .name = s },
+            .object => {
+                const name = item.strField("name") orelse return cx.refuse(message);
+                var scale: f32 = 1;
+                if (item.field("scale")) |s| {
+                    const given = s.float64() orelse return cx.refuse("a lora's scale must be a number");
+                    if (!std.math.isFinite(given) or @abs(given) > 16) return cx.refuse("a lora's scale must be a finite number from -16 to 16");
+                    scale = @floatCast(given);
+                }
+                pick.* = .{ .name = name, .scale = scale };
+            },
+            else => return cx.refuse(message),
+        }
+        // the server does not import the families: these are moss_image's lora.validName rules, which it checks again
+        if (pick.name.len == 0 or pick.name.len > 128 or pick.name[0] == '.') return cx.refuse("a lora's name must be a file name in the server's LoRA folder");
+        for (pick.name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-'))
+            return cx.refuse("a lora's name must be a file name in the server's LoRA folder (letters, digits, '.', '_' and '-')");
+    }
+    return out;
+}
 
 pub fn post(srv: *Server, c: *Conn, a: Allocator) !void {
     const cap = srv.info.image orelse {
@@ -130,7 +164,7 @@ fn encode(cx: *Cx, srv: *Server, text: []const u8) errors.Refused![]const u32 {
 }
 
 /// Every check that can refuse the request, then its prompt ids, before anything reaches the engine.
-fn prepare(srv: *Server, cx: *Cx, cap: api.ImageInfo, raw: Value) errors.Refused!Plan {
+pub fn prepare(srv: *Server, cx: *Cx, cap: api.ImageInfo, raw: Value) errors.Refused!Plan {
     if (raw != .object) return cx.refuse("images request body must be a JSON object");
     try checkFields(cx, raw);
     const model = raw.strField("model") orelse return cx.fail(.request, "model is required: send {s}", .{srv.config.served_name});
@@ -170,12 +204,12 @@ fn prepare(srv: *Server, cx: *Cx, cap: api.ImageInfo, raw: Value) errors.Refused
             return cx.refuse("seed plus n - 1 must fit in an unsigned 64-bit integer");
     }
     var steps: u32 = default_steps;
+    const steps_most = @min(max_steps, cap.max_steps);
     if (raw.get("steps")) |v| {
         const given = v.int64() orelse return cx.refuse("steps must be an integer");
-        const steps_most = @min(max_steps, cap.max_steps);
         if (given < 1 or given > steps_most) return cx.fail(.request, "steps must be from 1 to {d}", .{steps_most});
         steps = @intCast(given);
-    }
+    } else if (default_steps > steps_most) return cx.fail(.request, "the default steps {d} exceeds this model's limit of {d}: send steps explicitly", .{ default_steps, steps_most });
     var stream = false;
     if (raw.get("stream")) |v| {
         if (v != .bool) return cx.refuse("stream must be a boolean");
@@ -214,7 +248,8 @@ fn prepare(srv: *Server, cx: *Cx, cap: api.ImageInfo, raw: Value) errors.Refused
     for (seeds[0..@intCast(count)], 0..) |*value, index| {
         value.* = (seed orelse default_seed) + @as(u64, @intCast(index));
     }
-    return .{ .prompt = prompt_ids, .negative = negative_ids, .width = width, .height = height, .steps = steps, .guidance = guidance, .seeds = seeds, .count = @intCast(count), .stream = stream, .preview_interval = interval };
+    const loras = try lorasOf(cx, cap, raw);
+    return .{ .prompt = prompt_ids, .negative = negative_ids, .width = width, .height = height, .steps = steps, .guidance = guidance, .seeds = seeds, .count = @intCast(count), .stream = stream, .preview_interval = interval, .loras = loras };
 }
 
 fn imageRequest(srv: *Server, plan: Plan, seed: u64, result: *api.ImageResult, png: *std.ArrayList(u8)) api.ImageRequest {
@@ -229,16 +264,22 @@ fn imageRequest(srv: *Server, plan: Plan, seed: u64, result: *api.ImageResult, p
         .result = result,
         .png = png,
         .alloc = srv.gpa,
+        .loras = plan.loras,
     };
 }
 
 /// Submits once and waits for ``finished``; nothing has been written to the connection when it returns.
 fn generate(srv: *Server, c: *Conn, cx: *Cx, plan: Plan, seed: u64, result: *api.ImageResult, png: *std.ArrayList(u8)) errors.Refused!void {
+    const engine_id = srv.next_id.fetchAdd(1, .monotonic);
+    return generateSubmitted(srv, c, cx, plan, seed, engine_id, result, png);
+}
+
+/// Runs one already-numbered picture; background cancellation addresses that same engine id.
+pub fn generateSubmitted(srv: *Server, c: *Conn, cx: *Cx, plan: Plan, seed: u64, engine_id: api.Id, result: *api.ImageResult, png: *std.ArrayList(u8)) errors.Refused!void {
     if (c.peerGone()) return cx.fail(.capacity, "the client left before the picture was ready", .{});
     const request = imageRequest(srv, plan, seed, result, png);
     var box: Mailbox = .{ .io = srv.io, .gpa = srv.gpa };
     defer box.deinit();
-    const engine_id = srv.next_id.fetchAdd(1, .monotonic);
     if (srv.keepalive) |k| k.begin();
     defer if (srv.keepalive) |k| k.end();
     srv.engine.submitImage(engine_id, &request, .{ .ctx = &box, .event = Mailbox.onEvent }) catch |e| return progress.submitRefused(srv, cx, e);
@@ -279,8 +320,7 @@ fn reply(srv: *Server, c: *Conn, cx: *Cx, received: i96, plan: *const Plan, data
 
 /// The API's error shape at the refusal's status, logged first; a capacity refusal also carries Retry-After.
 fn send(c: *Conn, a: Allocator, cx: *Cx, id: []const u8) void {
-    var buf: [1400]u8 = undefined;
-    log.line("{s}", .{log.refused(&buf, id, cx.message)});
+    log.refusedLine(id, cx.message);
     const err = openai.errorBody(a, cx, null) catch return;
     const wrapped = openai.wrapError(a, err) catch return;
     if (cx.kind == .capacity) return routes.sendDraining(c, json.stringify(a, wrapped, .{}) catch return);

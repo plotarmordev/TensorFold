@@ -5,7 +5,6 @@ const core = @import("core");
 const ink = @import("inkling2");
 const rig_ = @import("contract_rig.zig");
 const ref = core.contract.inkling2_attn_ref;
-const M = @import("contract_inkling2_model.zig");
 
 const contract = core.contract;
 const c = contract.spec;
@@ -13,17 +12,18 @@ const g = contract.gates;
 const K = ink.kernels;
 const D = ref.D;
 const heads = ref.heads;
+const kv = ref.kv;
 const n_out = heads * D;
 const global_ring = 4096; // global keys to 1M wrap a 4,096-slot ring (key p in slot p % ring): no 2 GiB cache needed
 
-/// The launch kernels.attend picks: sliding chunks, a block a global chunk, a block a sub-chunk, one stream's prompt.
-pub const Path = enum { sliding, fold, split, prompt };
+/// kernels.attend's launches (sliding, global chunk, sub-chunk, one stream's prompt) and kernels.slide's (slide).
+pub const Path = enum { sliding, fold, split, prompt, slide };
 
 /// A control's planted fault, through the device's inputs only: the served kernels run as they are.
-pub const Plant = enum { none, late_bias, no_sink, q_ulp };
+pub const Plant = enum { none, late_bias, no_sink, q_ulp, late_proj };
 
-const fold_base = "inkling2 attn tf_ink2_attn_fold + tf_ink2_merge (global layers, 16,384-key chunks)";
-pub const fold_name = fold_base;
+pub const fold_name = "inkling2 attn tf_ink2_attn_fold + tf_ink2_merge (global layers, 16,384-key chunks)";
+const sliding_name = "inkling2 attn tf_ink2_rel_table + tf_ink2_attn + tf_ink2_merge (sliding layers: window 1,024, 256-key chunks)";
 
 /// Unused beside `bounds`: the reference derives each output's allowance from the device's own steps.
 fn depth(_: c.Shape) usize {
@@ -33,35 +33,52 @@ fn depth(_: c.Shape) usize {
 const sliding_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 4096 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 1048576 }, .{ .rows = 128, .n = n_out, .k = 300000 }, .{ .rows = 7, .n = n_out, .k = 1030 } };
 const fold_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 128, .n = n_out, .k = 300000 }, .{ .rows = 70, .n = n_out, .k = 16390 }, .{ .rows = 2, .n = n_out, .k = 1048576 } };
 const split_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 8, .n = n_out, .k = 1048576 }, .{ .rows = 64, .n = n_out, .k = 70000 }, .{ .rows = 33, .n = n_out, .k = 1030 } };
+const slide_shapes = [_]c.Shape{ .{ .rows = 130, .n = n_out, .k = 4096 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 8192 }, .{ .rows = 65, .n = n_out, .k = 1030 }, .{ .rows = 300, .n = n_out, .k = 1048576 } };
 const prompt_shapes = [_]c.Shape{ .{ .rows = 130, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 18432 }, .{ .rows = 256, .n = n_out, .k = 1048576 } };
 
-/// rows x 24 heads x 128 outputs; k: the first stream's context (Mini: same shapes, 8 key heads in the inputs).
-pub fn spec(path: Path, mini: bool) c.Spec {
+/// The masked-key entries: gate 1's plant at the first shape, then the longest context, as gate 4 takes it.
+const sliding_masked = [_]c.Shape{ .{ .rows = 8, .n = n_out, .k = 4096 }, sliding_shapes[1] };
+const global_masked = [_]c.Shape{ .{ .rows = 8, .n = n_out, .k = 2048 }, fold_shapes[1] }; // inside the ring: no wrap
+
+fn maskedName(path: Path) []const u8 {
+    return switch (path) {
+        inline else => |p| comptime spec(p).name ++ ", a non-finite value at a key masked in its tile",
+    };
+}
+
+/// rows x 24 heads x 128 outputs; k: the first stream's context (its last row's position + 1).
+pub fn spec(path: Path) c.Spec {
     const no: c.Tile = .{};
-    const rows32: c.Tile = .{ .size = if (mini) 64 else 32 }; // 192 (row, head) pairs: three 64-pair tiles
+    const rows32: c.Tile = .{ .size = 32 }; // 192 (row, head) pairs: three 64-pair tiles
     const s: c.Spec = .{ .name = "", .accum = .f32, .depth = depth, .ops = 12, .out = .bf16, .served = &fold_shapes };
     var x = s;
     switch (path) {
         .sliding => {
-            x.name = M.named("inkling2 attn tf_ink2_attn + tf_ink2_merge (sliding layers: window 1,024, 256-key chunks)", mini);
+            x.name = sliding_name;
             x.served = &sliding_shapes;
             x.tiles = .{ rows32, no, .{ .size = 1024 } };
         },
         .fold => {
-            x.name = M.named(fold_base, mini);
+            x.name = fold_name;
             x.tiles = .{ rows32, no, .{ .size = 16384 } };
         },
         .split => {
-            x.name = M.named("inkling2 attn tf_ink2_attn split + tf_ink2_merge (global layers, a block a 1,024-key sub-chunk)", mini);
+            x.name = "inkling2 attn tf_ink2_attn split + tf_ink2_merge (global layers, a block a 1,024-key sub-chunk)";
             x.served = &split_shapes;
             x.tiles = .{ rows32, no, .{ .size = 1024 } };
-            x.replaces = M.named(fold_base, mini);
+            x.replaces = fold_name;
         },
         .prompt => {
-            x.name = M.named("inkling2 attn tf_ink2_attn_prompt + tf_ink2_merge (one stream's prompt rows, 128 pairs a block)", mini);
+            x.name = "inkling2 attn tf_ink2_attn_prompt + tf_ink2_merge (one stream's prompt rows, 128 pairs a block)";
             x.served = &prompt_shapes;
-            x.tiles = .{ .{ .size = if (mini) 128 else 64 }, no, .{ .size = 16384 } }; // 384 pairs: three blocks
-            x.replaces = M.named(fold_base, mini);
+            x.tiles = .{ .{ .size = 64 }, no, .{ .size = 16384 } };
+            x.replaces = fold_name;
+        },
+        .slide => {
+            x.name = "inkling2 attn tf_ink2_attn_slide (one stream's sliding prompt rows: bias and chunk merge in place)";
+            x.served = &slide_shapes;
+            x.tiles = .{ rows32, no, .{ .size = 1024 } };
+            x.replaces = sliding_name;
         },
     }
     return x;
@@ -80,7 +97,7 @@ pub const Attn = struct {
     k: *const K.Kernels,
     path: Path,
     plant: Plant = .none,
-    m: M.Model = M.small,
+    masked: bool = false,
     shape: c.Shape = undefined,
     fill: g.Fill = .random,
     layer: K.Layer = undefined,
@@ -90,6 +107,8 @@ pub const Attn = struct {
     kc: []u16 = &.{},
     vc: []u16 = &.{},
     tab: []u16 = &.{},
+    rel: []u16 = &.{},
+    proj: []u16 = &.{},
     sink: []u16 = &.{},
     gate: []u16 = &.{},
     pos: []usize = &.{},
@@ -97,7 +116,7 @@ pub const Attn = struct {
     tol: []f64 = &.{},
     dev: Dev = .{},
 
-    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
+    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, rel: u64 = 0, proj: u64 = 0, proj_run: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
 
     pub fn deinit(self: *Attn) void {
         self.free();
@@ -106,7 +125,7 @@ pub const Attn = struct {
 
     fn free(self: *Attn) void {
         const a = self.rig.gpu.gpa;
-        inline for (.{ "q", "kc", "vc", "tab", "sink", "gate" }) |f| {
+        inline for (.{ "q", "kc", "vc", "tab", "rel", "proj", "sink", "gate" }) |f| {
             a.free(@field(self, f));
             @field(self, f) = &.{};
         }
@@ -119,13 +138,20 @@ pub const Attn = struct {
     }
 
     pub fn kernel(self: *Attn) g.Kernel {
-        var s = spec(self.path, self.m.mini);
+        var s = spec(self.path);
         s.name = switch (self.plant) {
             .none => s.name,
-            .late_bias => M.named("control: inkling2 attn sliding rows read each distance's bias one distance late", self.m.mini),
-            .no_sink => M.named("control: inkling2 attn global fold rows merged without their sink", self.m.mini),
-            .q_ulp => M.named("control: inkling2 attn prompt rows with one q value a bf16 step up (bit equality must see it)", self.m.mini),
+            .late_bias => "control: inkling2 attn sliding rows read each distance's bias one distance late",
+            .no_sink => "control: inkling2 attn global fold rows merged without their sink",
+            .q_ulp => "control: inkling2 attn prompt rows with one q value a bf16 step up (bit equality must see it)",
+            .late_proj => "control: inkling2 attn slide rows read each distance's projection column one distance late",
         };
+        if (self.masked) {
+            s.name = maskedName(self.path);
+            s.served = if (self.path == .sliding) &sliding_masked else &global_masked;
+            s.tiles = .{ .{}, .{}, .{} };
+            s.known = .{ .gate = .nonfinite, .finding = "a non-finite value at a key masked for a row of its block, inside the key range that row's merge reads, reaches that row as NaN (P = 0 times Inf inside the P x V mma)" };
+        }
         return .{ .spec = s, .ctx = self, .vt = &vt, .control = if (self.plant == .none) null else .shapes };
     }
 
@@ -136,7 +162,7 @@ pub const Attn = struct {
     }
 
     fn call(self: *const Attn) ref.Call {
-        return .{ .q = self.q, .k = self.kc, .v = self.vc, .tab = self.tab, .sink = self.sink, .gate = self.gate, .pos = self.pos, .stream = self.stream, .ring = self.layer.ring, .window = self.layer.window, .exact = self.fill == .stress, .kv = self.m.kv };
+        return .{ .q = self.q, .k = self.kc, .v = self.vc, .tab = self.tab, .sink = self.sink, .gate = self.gate, .pos = self.pos, .stream = self.stream, .ring = self.layer.ring, .window = self.layer.window, .exact = self.fill == .stress };
     }
 
     /// Two streams for decode windows (2..128 rows; the second at half the context), else one; prompt: one.
@@ -149,13 +175,13 @@ pub const Attn = struct {
         self.fill = fill;
         const a = self.rig.gpu.gpa;
         const rows = shape.rows;
-        self.layer = if (self.path == .sliding) K.Layer.sliding(1024, 2048) else .{ .window = 0, .ring = global_ring, .chunk = K.global_chunk, .tau = true };
+        self.layer = if (self.path == .sliding or self.path == .slide) K.Layer.sliding(1024, 2048) else .{ .window = 0, .ring = global_ring, .chunk = K.global_chunk, .tau = true };
         const ring: usize = self.layer.ring;
-        self.streams = if (self.path != .prompt and rows >= 2 and rows <= 128) 2 else 1;
+        self.streams = if (self.path != .prompt and self.path != .slide and rows >= 2 and rows <= 128) 2 else 1;
         const n1 = if (self.streams == 2) rows / 2 else 0;
         const n0 = rows - n1;
         const last1 = @max(n1, shape.k / 2);
-        const segs = [2]K.Seg{ .{ .row0 = 0, .n = @intCast(n0), .p0 = @intCast(shape.k - n0), .off = 0 }, .{ .row0 = @intCast(n0), .n = @intCast(n1), .p0 = @intCast(last1 - n1), .off = @intCast(ring * self.m.kv * D) } };
+        const segs = [2]K.Seg{ .{ .row0 = 0, .n = @intCast(n0), .p0 = @intCast(shape.k - n0), .off = 0 }, .{ .row0 = @intCast(n0), .n = @intCast(n1), .p0 = @intCast(last1 - n1), .off = @intCast(ring * kv * D) } };
         self.pos = try a.alloc(usize, rows);
         self.stream = try a.alloc(usize, rows);
         for (0..rows) |r| {
@@ -166,10 +192,12 @@ pub const Attn = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         try self.fillAll(rng, ring);
-        if (fill == .nonfinite) self.plantNonfinite(ring);
-        const tiles = try a.alloc(K.Tile, K.tileCount(rows, @intCast(self.m.group())) + 2);
+        if (fill == .nonfinite) {
+            if (self.masked) self.plantMasked(ring) else self.plantNonfinite(ring);
+        }
+        const tiles = try a.alloc(K.Tile, K.tileCount(rows, ref.group) + 2);
         defer a.free(tiles);
-        self.n_tiles = @intCast(try K.tiles(segs[0..self.streams], @intCast(self.m.group()), tiles));
+        self.n_tiles = @intCast(try K.tiles(segs[0..self.streams], ref.group, tiles));
         const pos32 = try a.alloc(i32, 2 * rows);
         defer a.free(pos32);
         for (0..rows) |r| {
@@ -180,7 +208,14 @@ pub const Attn = struct {
         d.q = try self.rig.input(std.mem.sliceAsBytes(self.q));
         d.kc = try self.rig.input(std.mem.sliceAsBytes(self.kc));
         d.vc = try self.rig.input(std.mem.sliceAsBytes(self.vc));
-        d.tab = try self.rig.input(std.mem.sliceAsBytes(self.tab));
+        if (self.path == .slide) { // the table the replaced launches read: tf_ink2_rel_table's of the same rel and proj
+            d.rel = try self.rig.input(std.mem.sliceAsBytes(self.rel));
+            d.proj = try self.rig.input(std.mem.sliceAsBytes(self.proj));
+            d.tab = try self.rig.scratch(self.tab.len * 2);
+            const r: K.Rows = .{ .rows = @intCast(rows), .heads = heads, .kv_heads = kv, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 0, .last_pos = 0 };
+            try K.relTable(self.k, self.rig.s, r, d.rel, d.proj, d.tab);
+            @memcpy(std.mem.sliceAsBytes(self.tab), try self.rig.bytes(d.tab, self.tab.len * 2));
+        } else d.tab = try self.rig.input(std.mem.sliceAsBytes(self.tab));
         d.sink = try self.rig.input(std.mem.sliceAsBytes(self.sink));
         d.gate = try self.rig.input(std.mem.sliceAsBytes(self.gate));
         d.pos = try self.rig.input(std.mem.sliceAsBytes(pos32[0..rows]));
@@ -193,7 +228,7 @@ pub const Attn = struct {
         d.po = try self.rig.scratch(parts * D * 4);
         d.pml = try self.rig.scratch(parts * 8);
         d.out = try self.rig.output(rows * n_out * 2);
-        if (self.path == .split or self.path == .prompt) d.base = try self.rig.scratch(rows * n_out * 2);
+        if (self.path == .split or self.path == .prompt or self.path == .slide) d.base = try self.rig.scratch(rows * n_out * 2);
         return true;
     }
 
@@ -203,10 +238,11 @@ pub const Attn = struct {
         const rows = self.shape.rows;
         const stress = self.fill == .stress;
         self.q = try a.alloc(u16, rows * n_out);
-        const kv = self.m.kv;
         self.kc = try a.alloc(u16, self.streams * kv * ring * D);
         self.vc = try a.alloc(u16, self.kc.len);
         self.tab = try a.alloc(u16, rows * heads * ref.extent);
+        self.rel = try a.alloc(u16, rows * heads * ref.d_rel);
+        self.proj = try a.alloc(u16, ref.d_rel * ref.extent);
         self.sink = try a.alloc(u16, rows * heads);
         self.gate = try a.alloc(u16, rows * n_out);
         const amp: f64 = if (self.fill == .nonfinite) 0.3 else 3; // non-finite rows: no p underflows, so 0 x inf never meets
@@ -230,12 +266,18 @@ pub const Attn = struct {
             for (self.vc[slot * D ..][0..D], x, 0..) |*o, v, dd| o.* = ref.bits(if (stress) periodic(slot % ring, col0 + dd) else v * inv);
         }
         var proj: [ref.d_rel * ref.extent]f64 = undefined;
-        for (&proj) |*p| p.* = ref.rn(rng.floatNorm(f64) * 0.5);
+        for (&proj, self.proj) |*p, *o| {
+            p.* = ref.rn(rng.floatNorm(f64) * 0.5);
+            o.* = ref.bits(p.*);
+        }
         var rel: [ref.d_rel]f64 = undefined;
         for (0..rows * heads) |rh| {
             for (&rel) |*v| v.* = rng.floatNorm(f64);
             const f = ref.clipFactor(&rel, ref.rel_clip);
-            for (&rel) |*v| v.* = ref.rn(v.* * f);
+            for (&rel, self.rel[rh * ref.d_rel ..][0..ref.d_rel]) |*v, *o| {
+                v.* = if (stress) 0 else ref.rn(v.* * f);
+                o.* = ref.bits(v.*);
+            }
             for (self.tab[rh * ref.extent ..][0..ref.extent], 0..) |*o, dd| {
                 var acc: f64 = 0;
                 for (rel, 0..) |rv, j| acc += rv * proj[j * ref.extent + dd];
@@ -268,12 +310,35 @@ pub const Attn = struct {
         if (p0 > 0) self.vc[at(1, (p0 - 1) % ring, 10, ring)] = inf | 0x8000;
     }
 
+    /// +Inf, -Inf and NaN in values at keys that rows of stream 0 mask and their blocks load; the rest stays finite.
+    fn plantMasked(self: *Attn, ring: usize) void {
+        const inf = c.toBf16(std.math.inf(f32));
+        const nan = c.toBf16(std.math.nan(f32));
+        const p0 = self.pos[0];
+        const n0 = self.shape.rows - if (self.streams == 2) self.shape.rows / 2 else 0;
+        const Key = struct { at: usize, kvh: usize, col: usize, bits: u16 };
+        const keys = [_]Key{
+            // masked for every row but the last
+            .{ .at = p0 + n0 - 1, .kvh = 1, .col = 9, .bits = inf },
+            // masked for row 0
+            .{ .at = p0 + 1, .kvh = 0, .col = 21, .bits = inf | 0x8000 },
+            // masked for the rows before the middle one
+            .{ .at = p0 + n0 / 2, .kvh = 2, .col = 100, .bits = nan },
+            // row 0's window start, masked for the rows after row 0
+            .{ .at = (p0 + 1) -| self.layer.window, .kvh = 3, .col = 55, .bits = nan },
+        };
+        for (keys[0..if (self.layer.window > 0) keys.len else keys.len - 1]) |x| {
+            self.vc[(x.kvh * ring + x.at % ring) * D + x.col] = x.bits;
+        }
+    }
+
     /// The device's own inputs: a control's faulted copy, else the true ones.
     fn planted(self: *Attn) !void {
         const a = self.rig.gpu.gpa;
         const d = &self.dev;
         d.q_run = d.q;
         d.tab_run = d.tab;
+        d.proj_run = d.proj;
         d.sink_run = d.sink;
         switch (self.plant) {
             .none => {},
@@ -291,6 +356,14 @@ pub const Attn = struct {
                 @memset(t, 0xff80);
                 d.sink_run = try self.rig.input(std.mem.sliceAsBytes(t));
             },
+            .late_proj => {
+                const t = try a.alloc(u16, self.proj.len);
+                defer a.free(t);
+                for (0..ref.d_rel) |j| for (0..ref.extent) |dd| {
+                    t[j * ref.extent + dd] = if (dd + 1 < ref.extent) self.proj[j * ref.extent + dd + 1] else 0;
+                };
+                d.proj_run = try self.rig.input(std.mem.sliceAsBytes(t));
+            },
             .q_ulp => {
                 const t = try a.dupe(u16, self.q);
                 defer a.free(t);
@@ -302,16 +375,23 @@ pub const Attn = struct {
 
     /// kernels.attend as the forward calls it; `path` picks its branch through `streams` and the partial room.
     fn launch(self: *Attn, path: Path, q: u64, tab: u64, sink: u64, out: u64) !void {
+        if (path == .slide) return self.slide(q, sink, out);
         const d = self.dev;
-        var r: K.Rows = .{ .rows = @intCast(self.shape.rows), .heads = heads, .kv_heads = @intCast(self.m.kv), .pos = d.pos, .seg_of = d.seg_of, .segs = d.segs, .tiles = d.tiles, .n_tiles = self.n_tiles, .last_pos = @intCast(self.shape.k - 1), .streams = @intCast(self.streams) };
+        var r: K.Rows = .{ .rows = @intCast(self.shape.rows), .heads = heads, .kv_heads = kv, .pos = d.pos, .seg_of = d.seg_of, .segs = d.segs, .tiles = d.tiles, .n_tiles = self.n_tiles, .last_pos = @intCast(self.shape.k - 1), .streams = @intCast(self.streams) };
         const stride = K.slotsFor(self.layer, self.shape.k);
         var slots: usize = 0; // no partial room for sub-chunks: global calls take the fold or the prompt kernel
         switch (path) {
-            .sliding, .prompt => {},
+            .sliding, .prompt, .slide => {},
             .fold => r.streams = 2, // the dispatcher's multi-stream branch: a block a chunk, its sub-chunks folded in order
             .split => slots = self.shape.rows * heads * stride * K.subs,
         }
         try K.attend(self.k, self.rig.s, r, self.layer, stride, slots, q, .{ .k = d.kc, .v = d.vc }, tab, d.po, d.pml, sink, d.gate, out);
+    }
+
+    fn slide(self: *Attn, q: u64, sink: u64, out: u64) !void {
+        const d = self.dev;
+        const r: K.Rows = .{ .rows = @intCast(self.shape.rows), .heads = heads, .kv_heads = kv, .pos = d.pos, .seg_of = d.seg_of, .segs = d.segs, .tiles = d.tiles, .n_tiles = self.n_tiles, .last_pos = @intCast(self.shape.k - 1) };
+        try K.slide(self.k, self.rig.s, r, self.layer, q, .{ .k = d.kc, .v = d.vc }, d.rel, d.proj_run, sink, d.gate, out);
     }
 
     pub fn run(self: *Attn) !void {
@@ -319,9 +399,9 @@ pub const Attn = struct {
         try self.rig.s.synchronize();
     }
 
-    /// The fold's bytes on the true inputs: the kernel the split and prompt launches must equal bit for bit.
+    /// The fold's bytes on the true inputs, which split and prompt must equal (slide: the sliding launches' bytes).
     pub fn replaced(self: *Attn) ![]const u8 {
-        try self.launch(.fold, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base);
+        try self.launch(if (self.path == .slide) .sliding else .fold, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base);
         return self.rig.bytes(self.dev.base, self.count() * 2);
     }
 
@@ -343,7 +423,7 @@ pub const Attn = struct {
         std.debug.assert(self.fill == .stress);
         const a = self.rig.gpu.gpa;
         const cl = self.call();
-        try Pool.run(a, .{ .call = &cl, .want = out, .tol = &.{}, .sim = .{ .acc = acc, .order = order } }, self.shape.rows * self.m.kv);
+        try Pool.run(a, .{ .call = &cl, .want = out, .tol = &.{}, .sim = .{ .acc = acc, .order = order } }, self.shape.rows * kv);
     }
 };
 
@@ -368,12 +448,11 @@ const Pool = struct {
             var i = j.first;
             while (i < j.items) : (i += j.step) {
                 if (pool.sim) |s| {
-                    const kv = pool.call.kv;
                     const r = i / kv;
-                    const h0 = (i % kv) * pool.call.perKv();
+                    const h0 = (i % kv) * ref.group;
                     const o = pool.want[(r * heads + h0) * D ..][0..D];
                     ref.simulate(pool.call, r, h0, s.acc, s.order, j.p, j.col, o);
-                    for (1..pool.call.perKv()) |e| @memcpy(pool.want[(r * heads + h0 + e) * D ..][0..D], o);
+                    for (1..ref.group) |e| @memcpy(pool.want[(r * heads + h0 + e) * D ..][0..D], o);
                 } else {
                     const at = i * D;
                     ref.row(pool.call, i / heads, i % heads, j.ks, pool.want[at..][0..D], pool.tol[at..][0..D]);

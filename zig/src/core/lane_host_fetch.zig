@@ -1,6 +1,8 @@
 //! A queued request's disk state read ahead while other streams run: it waits for the read, then restores from memory.
 const std = @import("std");
 const api = @import("engine_api.zig");
+const pc = @import("prompt_cache.zig");
+const exports = @import("lane_export.zig");
 const LaneHost = @import("lane_host.zig").LaneHost;
 const Job = LaneHost.Job;
 const prefetch = @import("rows_prefetch.zig");
@@ -8,10 +10,23 @@ const write = @import("rows_write.zig");
 const Name = @import("rows_chain.zig").Name;
 
 /// A queued job's read ahead: looked for once while others run, and the disk state it waits for.
-pub const Ticket = struct { looked: bool = false, name: ?Name = null, writing: ?Name = null, since: i128 = 0 };
+pub const Ticket = struct { page_name: ?Name = null, page_looked: bool = false, looked: bool = false, name: ?Name = null, writing: ?Name = null, since: i128 = 0 };
 
 /// Reads no queued request names go; then reads start for queued requests a disk state serves (the lock held).
 pub fn queue(h: *LaneHost) void {
+    if (h.page_disk) |d| {
+        d.sweep(h, pageNamed);
+        for (h.queued.items) |job| {
+            if (job.fetch.page_looked or job.request.background or !keyed(job.request)) continue;
+            job.fetch.page_looked = true;
+            const r = job.request;
+            var q: @import("prompt_radix.zig").Query = .of(r.cacheKey());
+            q.salt = r.cacheSalt();
+            q.starts = r.chunks;
+            job.fetch.page_name = d.requestName(q);
+            d.prefetch(q);
+        }
+    }
     const store = h.cache orelse return;
     const r = store.disk orelse return;
     if (r.fetch) |f| f.sweep(h, named);
@@ -24,6 +39,7 @@ pub fn queue(h: *LaneHost) void {
         if (!f.on()) return; // TENSORFOLD_RESTORE_PREFETCH=0: nothing is looked up or read here
         write.reap(r);
         const q = job.request;
+        const key = readKey(h, store, q);
         if (job.fetch.writing) |name| {
             if (r.worker) |w| if (w.names(name)) {
                 if (write.nowNs() - job.fetch.since < f.limits.wait_ns) continue;
@@ -32,13 +48,13 @@ pub fn queue(h: *LaneHost) void {
                 continue;
             };
             job.fetch.writing = null;
-        } else if (prefetch.writing(store, q.cacheKey(), q.chunks, h.spans(q))) |name| {
+        } else if (prefetch.writing(store, key, q.chunks, h.spans(q))) |name| {
             job.fetch.writing = name;
             job.fetch.since = write.nowNs();
             continue;
         }
         job.fetch.looked = true;
-        job.fetch.name = f.start(r, prefetch.choose(store, q.cacheKey(), q.chunks, h.spans(q)) orelse continue);
+        job.fetch.name = f.start(r, prefetch.choose(store, key, q.chunks, h.spans(q)) orelse continue);
     }
 }
 
@@ -60,14 +76,29 @@ pub fn stop(h: *LaneHost) void {
     f.stopAt(write.nowNs());
 }
 
+fn pageNamed(ctx: *anyopaque, name: Name) bool {
+    const h: *LaneHost = @ptrCast(@alignCast(ctx));
+    for (h.queued.items) |j| if (j.fetch.page_name) |n| if (std.mem.eql(u8, &n, &name)) return true;
+    for (h.admitted.items) |j| if (j.fetch.page_name) |n| if (std.mem.eql(u8, &n, &name)) return true;
+    return false;
+}
+
 fn named(h: *LaneHost, name: Name) bool {
     for (h.queued.items) |j| if (j.fetch.name) |n| if (std.mem.eql(u8, &n, &name)) return true;
     return false;
 }
 
+/// The key a queued request's read-ahead uses: the disk state its admission reads first, as `open` looks it up.
+fn readKey(h: *LaneHost, store: *pc.Store, q: *const api.Request) []const u32 {
+    const key = q.cacheKey(); // `lane_stream.open` looks a handoff up whole, so its cut on disk is read there first
+    if (q.handoff == null) return key;
+    const at: usize = if (store.find(key, q.chunks, h.spans(q))) |e| e.at else 0;
+    return if (at + 1 >= q.prompt.len) exports.resumable(q) else key; // the cut in RAM: below() reads the state below
+}
+
 /// A request the host's lookup keys by its tokens alone (no pictures), as `lane_stream.open` looks it up.
 fn keyed(r: *const api.Request) bool {
-    return !r.promptOnly() and r.prompt_logprobs == null and !r.untaught and r.images.len == 0 and r.audios.len == 0 and r.cacheKey().len > 0;
+    return r.scope == 0 and !r.promptOnly() and r.prompt_logprobs == null and !r.untaught and r.images.len == 0 and r.audios.len == 0 and r.cacheKey().len > 0;
 }
 
 /// A read finished: the engine thread, perhaps idle with every queued request waiting, looks again.

@@ -46,6 +46,20 @@ pub fn pick(values: []const u16) !Pick {
     return .{ .token = token, .chance = @floatCast(1 / sum) };
 }
 
+/// The head's stages: its own final norm and logits rows over `config.layers`, and no target steering plan.
+pub fn headStages(
+    m: *Model,
+    rows: u32,
+    hooks: forward.Mixer,
+    head: forward.Head,
+    norm: ?wts.Tensor,
+    logits: Ref,
+    hidden: Ref,
+    residual: Ref,
+) forward.Stages {
+    return .{ .model = m, .rows = rows, .hooks = hooks, .head = head, .norm = norm, .logits = logits, .hidden = hidden, .residual = residual, .steer = false };
+}
+
 /// One head pass over `rows` frame rows (ids and positions set): `hidden` row i beside token i; returns normed rows.
 pub fn encode(m: *Model, sc: *const Scratch, e: *mtl.ComputeEncoder, hooks: forward.Mixer, hidden: Ref, rows: u32, head: forward.Head) !Ref {
     const w = m.weights.mtp orelse return error.NoMtpHead;
@@ -53,10 +67,13 @@ pub fn encode(m: *Model, sc: *const Scratch, e: *mtl.ComputeEncoder, hooks: forw
     const f = &m.frame;
     const h: u32 = @intCast(m.config.hidden);
     const plane = @as(usize, sc.capacity) * h * 2;
-    try m.glue.embedding(e.*, m.config, m.weights.embed, f.get(.ids), f.get(.output), rows);
+    if (m.weights.exlr8) {
+        const t = m.weights.embed_bf16.?;
+        try m.glue.embeddingBf16(e.*, h, m.config.vocab, wts.ref(t), f.get(.ids), f.get(.output), rows);
+    } else try m.glue.embedding(e.*, m.config, m.weights.embed, f.get(.ids), f.get(.output), rows);
     e.barrier();
-    try m.glue.headNorm(e.*, f.get(.output), wts.ref(w.norm_embed), .{ .buffer = sc.planes }, h, rows, m.config.eps);
-    try m.glue.headNorm(e.*, hidden, wts.ref(w.norm_hidden), .{ .buffer = sc.planes, .offset = plane }, h, rows, m.config.eps);
+    try m.glue.headNormWith(e.*, f.get(.output), wts.ref(w.norm_embed), .{ .buffer = sc.planes }, h, rows, m.config.eps, m.weights.exlr8);
+    try m.glue.headNormWith(e.*, hidden, wts.ref(w.norm_hidden), .{ .buffer = sc.planes, .offset = plane }, h, rows, m.config.eps, m.weights.exlr8);
     e.barrier();
     try m.glue.tapRows(e.*, .{ .buffer = sc.planes }, .{ .buffer = sc.rows }, f.get(.mixed), .{ .rows = rows, .width = h, .capacity = sc.capacity, .planes = 2 });
     e.barrier();
@@ -64,7 +81,7 @@ pub fn encode(m: *Model, sc: *const Scratch, e: *mtl.ComputeEncoder, hooks: forw
     e.barrier();
     var lane = @import("core").segments.Lane{ .k = 0, .cb = undefined, .enc = e.*, .fence = undefined };
     defer e.* = lane.enc;
-    var s = forward.Stages{ .model = m, .rows = rows, .hooks = hooks, .head = head, .norm = w.norm, .logits = .{ .buffer = sc.logits }, .hidden = f.get(.hidden), .residual = f.get(.residual) };
+    var s = headStages(m, rows, hooks, head, w.norm, .{ .buffer = sc.logits }, f.get(.hidden), f.get(.residual));
     const block = m.config.layers;
     try s.pre(&lane, block);
     try s.mixer(&lane, block);

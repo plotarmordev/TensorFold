@@ -12,8 +12,10 @@ const interior = @import("prompt_interior.zig");
 const intermediate = @import("prompt_intermediate.zig");
 const index = @import("prompt_cache_index.zig");
 const forks = @import("prompt_cache_fork.zig");
+pub const why = @import("prompt_cache_why.zig"); // why a request resumed no further (#3686)
 pub const others = @import("prompt_cache_others.zig");
 pub const rows = @import("rows_store.zig");
+pub const splice = @import("prompt_splice.zig");
 /// A family's copy of one state.
 pub const Saved = *anyopaque;
 pub const singleReclaim = imprint.singleReclaim; // the learned-state file helpers, beside the Imprint that owns them
@@ -30,12 +32,15 @@ pub const Snapshots = struct {
         /// Make the live state `saved`'s: the next prompt chunk starts at its position.
         restore: *const fn (ptr: *anyopaque, owner: ?*anyopaque, saved: Saved) anyerror!void,
         drop: *const fn (ptr: *anyopaque, saved: Saved) void,
+        /// Whether this unborrowed snapshot may release its pool holds during reclaim; other holders retain theirs.
+        reclaimable: ?*const fn (ptr: *anyopaque, saved: Saved) bool = null,
         /// The storage a kept state holds: new storage up to `bytes`, or the spare storage it took (null: `bytes`).
         charged: ?*const fn (ptr: *anyopaque, saved: Saved) u64 = null,
         /// Free storage the family keeps for later saves, inside the budget (null: none).
         spare: ?*const fn (ptr: *anyopaque) u64 = null,
         /// Free spare storage until at most `room` bytes stay spare.
         trim: ?*const fn (ptr: *anyopaque, room: u64) void = null,
+        pressure_error: ?anyerror = null,
         /// Whether a save at `at` would take spare storage (no new storage).
         reuses: ?*const fn (ptr: *anyopaque, at: u32) bool = null,
         /// Write `saved` as learned state `key`, in files of the family's own under `dir` (null: nothing kept on disk).
@@ -57,6 +62,7 @@ pub const Snapshots = struct {
         forget: ?*const fn (ptr: *anyopaque, dir: [:0]const u8, key: u64) void = null,
         /// --learn-conversations: the state's image as rows and parts, and copies out of and into kept states.
         rows: ?*const rows.Image = null,
+        splice: ?*const fn (ptr: *anyopaque, saved: Saved, holes: []const splice.Hole) anyerror!Saved = null, // COW zero-RoPE KV splice
     };
 };
 /// What a paged store asks of the backend's pages: who holds each, and how many are free.
@@ -100,34 +106,46 @@ pub const Entry = struct {
     branched: bool = false, // resumed again after a later prompt kept a longer state extending it: never superseded
     intermediate: bool = false, // any kept state at a ladder position: once superseded, goes after other copies but before any newest state
     expired: bool = false, // hidden from lookups immediately, reclaimed only at safe host boundaries
+    deadline_ms: i64 = 0, // confidential keep: the monotonic-ms it expires at, wiped on collection (0: no deadline)
     removed_as: @import("prompt_cache_miss.zig").Reason = .evicted, // what the removal ring records when this entry goes
+    gone: why.Reason = .evicted, // what its removal tells a later miss: set where `expired` is
     borrowers: u32 = 0, // outstanding lookups: released by resumed or release, never evicted while borrowed
+    spill_pins: u16 = 0, // active disk gather or spill/restore pins: skipped during normal eviction
     serial: u64 = 0, // the store's count when it was kept: names it while no lookup borrows it (reborrow)
     ext: std.ArrayList(*Entry) = .empty, // live extensions born no earlier
     own: []u32 = &.{}, // the kept prompt's one copy, which `tokens` and at first `last` slice (empty: they own theirs)
+    remote: bool = false, // built on another machine's prefix (#1594 step 2b): a stream resuming it is remote too
+    spliced: bool = false, // compacted via zero-RoPE KV splice: non-shared across conversations, never disk-written
 };
-pub const Counts = struct { hits: u64 = 0, misses: u64 = 0, kept: u64 = 0, evicted: u64 = 0, refused: u64 = 0, failed: u64 = 0, trimmed: u64 = 0 };
+pub const Counts = struct { hits: u64 = 0, misses: u64 = 0, kept: u64 = 0, evicted: u64 = 0, refused: u64 = 0, failed: u64 = 0, trimmed: u64 = 0, lookup_failed: u64 = 0, spliced: u64 = 0 };
 pub const RestoreDetails = @import("prompt_cache_restore.zig").Details;
 pub const RestoreLog = @import("prompt_cache_restore.zig").Log;
 /// Where a prompt pass starts and where it stops to keep its state (marks sorted, in `a`).
-pub const Plan = struct { from: u32 = 0, marks: []const u32 = &.{}, miss: ?@import("prompt_cache_miss.zig").Miss = null };
+pub const Plan = struct { from: u32 = 0, marks: []const u32 = &.{}, miss: ?@import("prompt_cache_miss.zig").Miss = null, why: why.Why = .{} };
 /// The borrowed entry a backend restores; the caller must report resumed or release it, even on cancellation.
-pub const Lookup = struct { entry: ?*Entry = null, marks: []const u32 = &.{}, miss: ?@import("prompt_cache_miss.zig").Miss = null };
+pub const Lookup = struct { entry: ?*Entry = null, marks: []const u32 = &.{}, miss: ?@import("prompt_cache_miss.zig").Miss = null, why: why.Why = .{} };
 pub const Store = struct {
     image_frame: u32 = 0,
     ring: @import("prompt_cache_miss.zig").Ring = .{}, // recently removed or refused states, a fixed 3 KiB
     miss_counts: [@import("engine_status.zig").Status.PromptCache.miss_reason_names.len]u64 = @splat(0),
     image_query: ?[]const @import("lanes").stream.Image = null, // scoped to one serial lookup or keep
     salt: ?u64 = null, // current request identity, scoped by the lane host around lookup and keep
+    message_starts: []const u32 = &.{}, // Request.message_starts, scoped by the lane host around lookup
+    keep_remote: bool = false, // scoped to one keep: the state was built on another machine's prefix (#1594 step 2b)
+    keep_spliced: bool = false, // scoped to one keep: state stands on a zero-RoPE KV-spliced prefix (non-shared)
     restore_log: ?RestoreLog = null,
+    lookup_failing: u64 = 0, // failed lookups since the last that succeeded (prompt_cache_lookup_log.zig)
     gpa: Allocator,
     family: Snapshots,
     rules: Rules,
     budget: u64,
     most: usize = std.math.maxInt(usize), // states kept at most: a family's snapshot slots, one a state
+    confidential_keep: bool = false, // --confidential-keep-seconds: only a request's own keep_seconds keeps or resumes
     held: u64 = 0,
     clock: u64 = 0,
     serials: u64 = 0, // entries kept so far: the next one's serial
+    next_request: u64 = 0, // monotonic request generation counter for cadence turn deduplication
+    request_gen: u64 = 0, // current request generation scoped around keeps (0: mint per standalone keep)
     entries: std.ArrayList(*Entry) = .empty,
     by_position: std.ArrayList(*Entry) = .empty, // nonowning, longest first; equal positions retain insertion order
     counts: Counts = .{},
@@ -136,15 +154,22 @@ pub const Store = struct {
     disk: ?*rows.Rows = null, // --learn-conversations: every kept state written behind to disk, read back where it pays
     active_rewind_at: u32 = 0, // the last lookup's rewind state (0: none); hosts keep a pass's states before the next lookup
     active_rewind_key: u64 = 0, // the selected rewind prefix, so interleaved keeps tag only its token path
+    active_rewind_repeat: bool = false, // the last lookup's rewind prefix was a recent one (a repeating client)
+    recent_rewinds: [16]u64 = @splat(0), // the last 16 rewind prefixes; a repeat leaves a hole and moves to the cursor
+    recent_next: u8 = 0,
     links_lost: bool = false, // an allocation failure left the extension links incomplete: `extended` scans
     reservation_guard: ?@import("prompt_cache_reserve.zig").Guard = null, // scoped to an admission lookup
     hold: bool = false, // memory pressure: lookups plan no marks and keeps refuse, so no new state is kept
+    report_state: @import("prompt_cache_report.zig").State = .{},
     over: []const u8 = "", // what refusing a state past the whole budget adds: the setting that keeps it otherwise
     keep_others: bool = false, // a new state may evict only its own conversation's states (prompt_cache_others.zig)
     eviction: Eviction = .main,
     resume_carry: @import("prompt_cache_decay.zig").Credit = .{},
     repeat_log: @import("prompt_cache_repeat.zig").Log = .{},
+    gone: why.Gone = .{}, // states removed or refused lately, read only to name a later miss's reason
     const SHARED_KEYS = 64;
+    /// High bit marking a post-reply warm pass that continues the preceding turn for cadence counting.
+    pub const continuation_bit: u64 = @as(u64, 1) << 62;
     pub const lookupUserImages = images.lookupUser;
     pub const keepBornImages = images.keepBorn;
     pub const lookupUserFrame = images.lookupUserFrame;
@@ -162,18 +187,10 @@ pub const Store = struct {
         s.shared_keys.deinit(s.gpa);
         s.repeat_log.deinit(s.gpa);
         s.held = 0;
+        if (s.confidential_keep) lifetime.forgetGone(s); // no removal record outlives a confidential store
     }
 
-    pub fn free(s: *Store, e: *Entry) void {
-        if (s.disk) |r| rows.write.dropped(r, e);
-        s.family.vtable.drop(s.family.ptr, e.saved);
-        s.gpa.free(if (e.own.len > 0) e.own else e.tokens);
-        s.gpa.free(e.decode_spans);
-        s.gpa.free(e.images);
-        if (e.own.len == 0 or e.last.ptr != e.own.ptr) s.gpa.free(e.last);
-        e.ext.deinit(s.gpa);
-        s.gpa.destroy(e);
-    }
+    pub const free = lifetime.free; // the entry and each copy it owns, once; confidential keeps zero token copies first
 
     pub fn remove(s: *Store, i: usize) void {
         std.debug.assert(s.entries.items[i].borrowers == 0);
@@ -183,7 +200,8 @@ pub const Store = struct {
         policy.unlink(s, e);
         s.held -= e.bytes;
         // Clear and failed restores must not publish invalid state; backend expiry is still spillable.
-        if (s.disk) |r| if (!e.expired or e.removed_as == .expired) rows.write.evicted(r, e);
+        if (s.disk) |r| if ((!e.expired or e.removed_as == .expired) and !e.remote and !e.spliced) rows.write.evicted(r, e);
+        if (!s.confidential_keep) s.gone.note(e.tokens, e.at, why.entryKey(e), e.gone); // confidential: no token ids
         s.free(e);
     }
 
@@ -206,6 +224,7 @@ pub const Store = struct {
     /// The live entry `serial` names, borrowed again; null when it has been evicted or expired since.
     pub fn reborrow(s: *Store, serial: u64) ?*Entry {
         if (serial == 0) return null; // no entry the index holds has it: an unnumbered one is never lent
+        lifetime.sweepDeadlines(s); // a deferred reborrow after keep_seconds takes the cold-lookup fallback
         for (s.entries.items) |e| if (e.serial == serial and !e.expired) {
             e.borrowers += 1;
             return e;
@@ -235,7 +254,7 @@ pub const Store = struct {
             const skip = for (s.entries.items) |e| {
                 if (restoring != null and e.saved == restoring.?) break e;
             } else null;
-            s.remove(s.victimBut(skip, prompt, @intCast(prompt.len)) orelse return false);
+            s.remove(@import("rows_pin.zig").victimBut(s, skip, prompt, @intCast(prompt.len)) orelse return false);
             s.counts.evicted += 1;
         }
         return true;
@@ -245,7 +264,6 @@ pub const Store = struct {
     pub fn usable(s: *const Store, at: u32, starts: []const u32) bool {
         return at > 0 and (!s.rules.planned or s.startAt(starts, at) == at);
     }
-
     /// The chunk start at or before `at`: the request's, else the family's grid (0 when none).
     fn startAt(s: *const Store, starts: []const u32, at: u32) u32 {
         if (starts.len == 0 and s.rules.grid > 0) return at - at % s.rules.grid;
@@ -296,7 +314,7 @@ pub const Store = struct {
                 if (fresh_marks) |m| if (m.ptr != l.marks.ptr) a.free(m);
                 // Restored: this state may go too; a peer restores before it drops.
                 s.reserve(prompt, @intCast(prompt.len), null, l.marks, spans, @import("prompt_cache_reserve.zig").endpointFor(s, prompt, at, history_len, starts, spans));
-                return .{ .from = at, .marks = l.marks, .miss = l.miss };
+                return .{ .from = at, .marks = l.marks, .miss = l.miss, .why = l.why };
             } else |err| {
                 // a refused state is dropped, then the next shorter RAM state is tried before the pass from the start
                 if (fresh_marks == null) fresh_marks = l.marks else a.free(l.marks);
@@ -309,7 +327,7 @@ pub const Store = struct {
         if (fresh_marks != null and l.marks.ptr != marks_.ptr) a.free(l.marks);
         if (refused_restore and l.miss != null) l.miss.?.reason = .restore_failed; // a state was chosen and its restore refused
         s.reserve(prompt, @intCast(prompt.len), null, marks_, spans, @import("prompt_cache_reserve.zig").endpointFor(s, prompt, 0, history_len, starts, spans));
-        return .{ .marks = marks_, .miss = l.miss };
+        return .{ .marks = marks_, .miss = l.miss, .why = l.why };
     }
 
     /// Look up canonical-span state and marks without restoring; the caller later reports resumed.
@@ -329,10 +347,14 @@ pub const Store = struct {
 
     /// `lookupUser`; with `disk` false only RAM states (a retry after a refusal must not recall the refused one).
     fn lookupUserAt(s: *Store, a: Allocator, prompt: []const u32, born: u32, history_len: u32, rewind_len: u32, user_end: u32, shared: []const u32, starts: []const u32, spans: []const modes.Span, disk: bool) !Lookup {
+        if (disk) {
+            s.next_request += 1;
+            s.request_gen = s.next_request;
+        }
         s.resume_carry = .{};
         s.collectExpired();
         const endpoint = if (s.rules.planned) s.startAt(starts, history_len) else history_len;
-        const rewind = if (s.rules.planned) s.startAt(starts, rewind_len -| s.rules.lookahead) else rewind_len -| s.rules.lookahead;
+        const rewind = if (s.rules.planned) s.startAt(starts, rewind_len -| s.rules.lookahead) else @import("prompt_message_starts.zig").rewind(s, rewind_len) -| s.rules.lookahead;
         const endpoint_bytes = if (endpoint > 0 and (endpoint < prompt.len or (s.rules.warm != .off and endpoint == prompt.len)) and endpoint + s.rules.lookahead <= prompt.len) s.family.vtable.bytes(s.family.ptr, endpoint) else 0;
         const rewind_bytes = if (rewind > 0 and rewind < prompt.len and rewind + s.rules.lookahead <= prompt.len and s.usable(rewind, starts)) s.family.vtable.bytes(s.family.ptr, rewind) else 0;
         const priority_bytes = if (endpoint_bytes <= s.budget) endpoint_bytes else 0;
@@ -346,11 +368,18 @@ pub const Store = struct {
         {
             kept.rewind = true;
         };
-        const e = if (disk)
-            rows.read.recall(s, prompt, born, starts, spans, s.recall(prompt, born, starts, spans, s.find(prompt, starts, spans)))
-        else
-            s.find(prompt, starts, spans);
+        const ram = s.find(prompt, starts, spans);
+        const exact = if (disk) rows.read.recall(s, prompt, born, starts, spans, s.recall(prompt, born, starts, spans, ram)) else ram;
+        const e = @import("prompt_cache_splice.zig").trySplice(s, prompt, born, spans, exact);
+        // a state recalled under min_gap before the rewind is the rewind state: no second copy (keptNear's rule)
+        if (e) |x| if (x != ram and x.at <= s.active_rewind_at and s.active_rewind_at - x.at < s.rules.min_gap) {
+            x.rewind = true;
+            s.active_rewind_at = x.at;
+            s.active_rewind_key = sharedKey(prompt[0 .. x.at + s.rules.lookahead]);
+        };
+        s.noteRewind(); // once, after the adoption: the ring records the key the store holds
         @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
+        const reason = why.diagnose(s, prompt, starts, spans, e); // before marks or reserve change the store
         if (e == null) s.counts.misses += 1;
         const miss = @import("prompt_cache_miss.zig").derive(s, prompt, starts, spans, e);
         if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;
@@ -364,25 +393,46 @@ pub const Store = struct {
             a.free(ordinary);
             return err;
         };
-        const marked = intermediate.add(s, a, prompt, from, history_len, starts, spans, marks_, endpoint, endpoint_bytes, e) catch |err| {
+        const laddered = intermediate.add(s, a, prompt, from, history_len, starts, spans, marks_, endpoint, endpoint_bytes, e) catch |err| {
             a.free(marks_);
             return err;
         };
-        for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
+        const marked = @import("prompt_message_starts.zig").add(s, a, prompt, born, from, history_len, starts, spans, laddered, endpoint, endpoint_bytes, e) catch |err| {
+            a.free(laddered);
+            return err;
+        };
+        if (e == null or !e.?.spliced) for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
             const at = if (s.rules.planned) s.startAt(starts, w) else w;
             for (marked) |m| if (m == at or (m < at and !s.rules.planned and prompt.len < s.rules.min_prompt)) s.noteShared(prompt[0 .. m + s.rules.lookahead]);
-        }
+        };
         var primary = @import("prompt_cache_reserve.zig").endpointFor(s, prompt, from, history_len, starts, spans);
         if (history_len == 0 and primary == 0) for (marked) |at| {
             if (at != s.active_rewind_at) primary = @max(primary, at);
         };
         s.reserve(prompt, born, e, marked, spans, primary);
+        const requested = primary > from and primary < prompt.len and (std.mem.indexOfScalar(u32, marked, primary) != null or s.family.vtable.bytes(s.family.ptr, primary) > s.budget);
         const fitted = try @import("prompt_cache_reserve.zig").fitting(s, a, prompt, marked, spans, e, born, primary);
+        const affordable = @import("prompt_cache_budget.zig").add(s, a, fitted, .{ .prompt = prompt, .born = born, .from = from, .endpoint = primary, .requested = requested, .starts = starts, .spans = spans, .restored = e }) catch |err| {
+            a.free(fitted);
+            return err;
+        };
         if (e) |entry| entry.borrowers += 1;
-        return .{ .entry = e, .marks = fitted, .miss = miss };
+        return .{ .entry = e, .marks = affordable, .miss = miss, .why = reason };
     }
 
     const reserve = @import("prompt_cache_reserve.zig").reserve;
+
+    /// Whether this lookup's rewind prefix came up recently, then remember it as the newest (a repeat moves up).
+    pub fn noteRewind(s: *Store) void {
+        const key = s.active_rewind_key;
+        s.active_rewind_repeat = false;
+        if (key == 0) return;
+        const seen = std.mem.indexOfScalar(u64, &s.recent_rewinds, key);
+        s.active_rewind_repeat = seen != null;
+        if (seen) |i| s.recent_rewinds[i] = 0;
+        s.recent_rewinds[s.recent_next] = key;
+        s.recent_next = @intCast((s.recent_next + 1) % s.recent_rewinds.len);
+    }
 
     /// Every kept state goes after a weight change, and learned states on disk stop being read: old arithmetic.
     pub fn clear(s: *Store) void {
@@ -390,20 +440,30 @@ pub const Store = struct {
         for (s.entries.items) |e| {
             e.expired = true;
             e.removed_as = .cleared;
+            e.gone = .cleared;
         }
         s.collectExpired();
         s.shared_keys.clearRetainingCapacity();
         s.imprint = null;
         s.disk = null;
+        s.request_gen = 0;
         s.active_rewind_at = 0;
+        s.active_rewind_repeat = false;
+        s.recent_rewinds = @splat(0);
         s.resume_carry = .{};
     }
+
+    /// Deadline-stamp the entries a `keep_seconds` request just kept under the salt: serials past `since`.
+    pub const confine = @import("prompt_cache_lifetime.zig").confine;
+    /// Turn on confidential keeps: the removal records' token ids are wiped, and no later removal writes any.
+    pub const confide = lifetime.confide;
 
     /// Forget a failed peer state matching the token prefix and canonical spans through at.
     pub fn forget(s: *Store, prompt: []const u32, at: u32, spans: []const modes.Span) void {
         for (s.entries.items) |e| if (!e.expired and e.salt == s.salt and e.at == at and e.tokens.len <= prompt.len and std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len]) and modes.equal(e.decode_spans, spans, e.at) and images.matches(s, e)) {
             s.counts.failed += 1;
             e.expired = true;
+            e.gone = .expired;
             return s.collectExpired();
         };
     }
@@ -439,6 +499,7 @@ pub const Store = struct {
         const short = !s.rules.planned and prompt.len < s.rules.min_prompt; // the history's mark only, where the pass cuts a chunk anyway
         if (short and s.rules.chunk == 0) return &.{};
         var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(a);
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         // a warm pass (its history the whole prompt) keeps where a state can be keyed, its lookahead before the end
@@ -483,7 +544,7 @@ pub const Store = struct {
     pub const keepBorn = @import("prompt_cache_keep.zig").keepBorn;
 
     /// A learned state on disk longer than `have`, read back as a shared entry; else `have` (none, or reading failed).
-    fn recall(s: *Store, prompt: []const u32, born: u32, starts: []const u32, spans: []const modes.Span, have: ?*Entry) ?*Entry {
+    pub fn recall(s: *Store, prompt: []const u32, born: u32, starts: []const u32, spans: []const modes.Span, have: ?*Entry) ?*Entry {
         const im = s.imprint orelse return have;
         const read = s.family.vtable.read orelse return have;
         const m = im.best(prompt, starts, s.rules.planned, if (have) |x| x.at else 0) orelse return have;
@@ -491,7 +552,7 @@ pub const Store = struct {
         if (!modes.equal(&.{}, spans, m.at)) return have; // the request decodes rows the learned prompt pass prefilled
         const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
         while (bytes <= s.budget and (s.held + s.spare() + bytes > s.budget or s.entries.items.len >= s.most)) {
-            s.remove(others.victim(s, have, prompt, born, bytes, 1) orelse return have);
+            s.remove(@import("rows_pin.zig").victimOthers(s, have, prompt, born, bytes, 1) orelse return have);
             s.counts.evicted += 1;
         }
         if (bytes > s.budget) return have;
@@ -516,55 +577,24 @@ pub const Store = struct {
     /// A half-made recalled entry undone (`saved` once read); the lookup goes on with `have`.
     fn drop(s: *Store, e: *Entry, have: ?*Entry, saved: bool) ?*Entry {
         if (saved) s.family.vtable.drop(s.family.ptr, e.saved);
-        s.gpa.free(e.tokens);
-        s.gpa.free(e.last);
+        lifetime.freeTokens(s, e.tokens);
+        lifetime.freeTokens(s, e.last);
         s.gpa.destroy(e);
         return have;
     }
 
     /// One log line after a prompt pass: where it resumed, how many states it kept, and what the store holds.
-    pub fn report(s: *const Store, prompt: usize, from: u32, kept: u64) void {
-        if (@import("builtin").is_test) return;
-        std.log.info("prompt cache: {d} tokens, resumed at {d}, kept {d}; {d} states, {d} MiB and {d} MiB spare of {d} MiB (hits {d}, misses {d}, evicted {d}, refused {d}, failed {d}, trimmed {d})", .{ prompt, from, kept, s.entries.items.len, s.held >> 20, s.spare() >> 20, s.budget >> 20, s.counts.hits, s.counts.misses, s.counts.evicted, s.counts.refused, s.counts.failed, s.counts.trimmed });
-    }
-
-    pub fn fail(s: *Store, at: u32, err: anyerror) bool {
-        defer s.counts.failed += 1;
-        note("keeping {d} tokens failed ({s}); a later turn prefills them", .{ at, @errorName(err) });
-        return false;
-    }
-
+    pub const report = @import("prompt_cache_report.zig").report;
+    pub const fail = @import("prompt_cache_note.zig").fail;
     /// The entry to free first, never `skip`: a superseded one, no branch point, oldest; else the oldest, rewind last.
     pub const victimBut = policy.victimBut;
     pub const victimMain = policy.victimMain;
     const extended = policy.extended;
 };
-
 pub const note = @import("prompt_cache_note.zig").note; // a line on the engine's log (tests stay quiet)
 pub const Seen = @import("prompt_cache_status.zig").Seen;
 pub const status = @import("prompt_cache_status.zig"); // read-only copies for /stats and the dashboard
-
+pub const budget_fallback = @import("prompt_cache_budget.zig");
 test {
-    _ = @import("prompt_cache_review_test.zig");
-    _ = @import("prompt_cache_promised_test.zig");
-    _ = @import("prompt_cache_queue_room_test.zig");
-    _ = @import("prompt_cache_index_test.zig");
-    _ = @import("prompt_cache_test.zig");
-    _ = @import("prompt_cache_learn_test.zig");
-    _ = @import("prompt_cache_rewind_test.zig");
-    _ = @import("prompt_cache_interior_test.zig");
-    _ = @import("prompt_cache_intermediate_test.zig");
-    _ = @import("prompt_cache_branch_test.zig");
-    _ = @import("prompt_cache_newest_test.zig");
-    _ = @import("prompt_cache_fork_test.zig");
-    _ = @import("prompt_cache_give_test.zig");
-    _ = @import("prompt_cache_lifetime_test.zig");
-    _ = @import("prompt_cache_scan_test.zig");
-    _ = @import("learned_fault_test.zig");
-    _ = modes;
-    _ = rows;
-    _ = @import("prompt_cache_repeat_test.zig");
-    _ = @import("prompt_cache_tail_test.zig");
-    _ = @import("prompt_cache_others_test.zig");
-    _ = @import("prompt_cache_miss_test.zig");
+    _ = @import("prompt_cache_tests.zig");
 }

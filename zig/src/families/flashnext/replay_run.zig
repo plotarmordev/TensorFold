@@ -26,6 +26,8 @@ pub const WarmProbe = struct { ctx: *const anyopaque, run: *const fn (ctx: *cons
 
 pub const Run = struct {
     window: WindowSettings = .{},
+    shape: @import("flashnext_memory").shape.Shape = @import("flashnext_memory").shape.flashnext_125b,
+    has_mtp: bool = true,
     arena: std.mem.Allocator,
     device: mtl.Device,
     queue: mtl.Queue,
@@ -122,7 +124,7 @@ pub const Run = struct {
     head_md1: ?Buf = null, // a gated head step's one-row dims, in place of the head's own
     head_draw: ?@import("sample.zig").HeadDraw = null, // a sampled reply's head step drafts by its keyed rule
     gx: ?*@import("gx.zig").Gx = null, // windows from its min_rows on the grouped experts (TF_FLASHNEXT_GROUPED_ROWS)
-    gx_shared: bool = false, // shared rounds opt into grouped experts (TF_FN_GX_SHARED)
+    gx_shared: bool = false, // loader selects shared-round policy (TF_FN_GX_SHARED)
     xnew_header: []const u8 = "",
     tp: ?*Tp2 = null, // TP=2 across two Macs (tp.zig): the target layers' experts split by id, outputs exchanged
     tp_layer: bool = false, // the experts being encoded are a target layer's (the MTP head keeps all of its own)
@@ -131,10 +133,12 @@ pub const Run = struct {
     sel_meta_pipe: mtl.Pipeline = undefined,
     pool_abs_pipe: mtl.Pipeline = undefined,
     pool_pos_pipe: mtl.Pipeline = undefined, // fz_idx_pool_pos: an image stream's blocks at their three positions (the standard frame)
+    text_root: []const u8 = "language_model.", // checkpoint text prefix (`language_model.` or top-level `""`)
     ngram: []const u8 = "shard_", // how the checkpoint spells its n-gram table shards (index.ngramSpelling)
+    ngram_layout: @import("index.zig").NgramLayout = .sharded,
 
     load_limit: u64 = 0,
-    objects: @import("owned.zig").Owner(mtl) = .{},
+    objects: @import("../../core/owned.zig").Owner(mtl) = .{},
     files: std.ArrayList(c_int) = .empty,
     maps: std.ArrayList(mtl.MappedFile) = .empty,
     tfq3: ?*@import("tfq3.zig").Pipes = null,
@@ -144,22 +148,40 @@ pub const Run = struct {
     closed: bool = false,
 
     pub fn begin(r: *Run, cb: mtl.CommandBuffer, mode: mtl.DispatchType) void {
+        if (r.tp) |t| if (t.sync.event != null) {
+            t.sync_queue = r.queue;
+            t.sync.active = true;
+        };
         r.enc = if (r.fsr) |s| s.commands.begin(cb, mode) else cb.compute(mode);
     }
 
     pub fn finishEncoding(r: *Run, cb: mtl.CommandBuffer) !mtl.CommandBuffer {
         if (r.fsr) |s| return s.commands.end(r.enc);
+        if (r.tp) |t| if (t.sync.event != null) {
+            const final = r.enc.commandBuffer();
+            t.sync.end(r.enc);
+            try t.sync.check();
+            if (t.failed.load(.acquire)) return error.TpLinkFailed;
+            return final;
+        };
         r.enc.end();
         return cb;
     }
 
     pub fn abort(r: *Run) void {
+        if (r.tp) |t| if (t.sync.event != null) return t.sync.end(r.enc);
         if (r.fsr) |s| {
             s.commands.abort(r.enc);
             const drain = r.queue.commandBuffer();
             drain.commit();
             drain.wait();
         } else r.enc.end();
+    }
+
+    pub fn prepareTpDrop(r: *Run) bool {
+        const t = r.tp orelse return true;
+        if (t.sync.event == null) return true;
+        return @import("tp_sync_exchange.zig").prepareDrop(t, &r.objects, r.queue);
     }
 
     pub const deinit = @import("run_cleanup.zig").drop;
@@ -196,6 +218,7 @@ pub const Run = struct {
         const b = try r.allocate(n);
         errdefer b.deinit();
         @memset(b.contents()[0..n], 0);
+        if (comptime @import("builtin").os.tag == .linux) b.didModifyAll();
         try r.keep(b);
         return b;
     }
@@ -251,6 +274,7 @@ pub const Run = struct {
         const b = try r.allocate(@max(e.len, 64));
         errdefer b.deinit();
         try readAll(e.fd, b.contents()[0..e.len], e.at);
+        if (comptime @import("builtin").os.tag == .linux) b.didModifyAll();
         r.loaded += e.len;
         try r.keep(b);
         return .{ .b = b };
@@ -265,16 +289,17 @@ pub const Run = struct {
     pub fn group(r: *Run, first: usize, count: usize, suffix: []const u8) !Buf {
         var total: usize = 0;
         var name: [160]u8 = undefined;
-        const fmt = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.{s}{d}.{s}";
-        for (first..first + count) |s| total += (try r.entry(try std.fmt.bufPrint(&name, fmt, .{ r.ngram, s, suffix }))).len;
+        const fmt = "{s}model.layers.1.ple.ple_embedding.ngram_embedding.{s}{d}.{s}";
+        for (first..first + count) |s| total += (try r.entry(try std.fmt.bufPrint(&name, fmt, .{ r.text_root, r.ngram, s, suffix }))).len;
         const b = try r.allocate(total);
         errdefer b.deinit();
         var at: usize = 0;
         for (first..first + count) |s| {
-            const e = try r.entry(try std.fmt.bufPrint(&name, fmt, .{ r.ngram, s, suffix }));
+            const e = try r.entry(try std.fmt.bufPrint(&name, fmt, .{ r.text_root, r.ngram, s, suffix }));
             try readAll(e.fd, b.contents()[at .. at + e.len], e.at);
             at += e.len;
         }
+        if (comptime @import("builtin").os.tag == .linux) b.didModifyAll();
         r.loaded += total;
         try r.keep(b);
         return .{ .b = b };
