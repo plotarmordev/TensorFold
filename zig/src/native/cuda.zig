@@ -238,8 +238,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
 }
 
 fn openDrama(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
-    if (o.tp != 1 or o.rank != 0 or (o.lanes_fixed and o.lanes != 1)) {
-        problem.* = "Drama 3 serves one synthesis on one CUDA device: use --parallel 1 and no tensor parallelism";
+    if (o.tp != 1 or o.rank != 0 or (o.lanes_fixed and (o.lanes < 1 or o.lanes > 2))) {
+        problem.* = "Drama 3 needs one CUDA device: use --parallel 1 or 2 and no tensor parallelism";
         return null;
     }
     const frames = o.max_frames orelse drama_host.default_max_frames;
@@ -266,7 +266,7 @@ fn openDrama(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]
         return null;
     };
     const mask = if (o.expert_mask) |path| try drama.expert_mask.read(a, io, path, problem) orelse return null else null;
-    return drama_host.open(gpa, io, o.dir, "", .{ .context = @intCast(window), .max_frames = frames, .silence_onset_s = o.silence_onset_s, .silence_mid_s = o.silence_mid_s, .cfg_every = o.cfg_every, .cfg_batched = o.cfg_batched, .device = device, .expert_mask = mask }) catch |e| {
+    return drama_host.open(gpa, io, o.dir, "", .{ .parallel = if (o.lanes_fixed) @intCast(o.lanes) else 1, .context = @intCast(window), .max_frames = frames, .silence_onset_s = o.silence_onset_s, .silence_mid_s = o.silence_mid_s, .cfg_every = o.cfg_every, .cfg_batched = o.cfg_batched, .device = device, .expert_mask = mask }) catch |e| {
         const hint = if (e == error.OutOfDeviceMemory and o.max_frames != null) "; the codec's buffers grow with --max-frames" else "";
         problem.* = try std.fmt.allocPrint(a, "the native Drama 3 CUDA engine could not load the checkpoint ({s}){s}", .{ @errorName(e), hint });
         return null;

@@ -1,4 +1,4 @@
-//! Drama 3 speech behind the native server: one synthesis at a time on a single worker thread that owns the CUDA
+//! Drama 3 speech behind the native server: one synthesis per worker thread that owns the CUDA
 //! context, stream, text backbone, codebook tower and DAC codec. Prompts carry the built-in voice or a voice reference.
 const std = @import("std");
 const cuda = @import("cuda");
@@ -33,6 +33,7 @@ const stream_chunk_frames = 4;
 const whole_chunk_frames = 16;
 
 pub const Options = struct {
+    parallel: u32 = 1,
     context: usize = 8192,
     /// Frames one synthesis may generate; the context holds them beside the prompt.
     max_frames: usize = default_max_frames,
@@ -81,6 +82,7 @@ const Host = struct {
     // Under `mutex`: the one admitted request and what status reports of it.
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
+    peer: ?*Host = null, // fixed before publishing the engine
     slot: ?Job = null,
     running: bool = false,
     cancelled: bool = false,
@@ -138,7 +140,10 @@ const Host = struct {
         h.lock();
         defer h.unlock();
         if (h.closing) return error.Closed;
-        if (h.slot != null) return error.Busy;
+        if (h.slot != null) {
+            if (h.peer) |second| return submitSpeechFn(second, id, request, sink);
+            return error.Busy;
+        }
         h.slot = .{ .id = id, .request = request, .sink = sink };
         h.cancelled = false;
         h.wake.signal(h.io);
@@ -178,6 +183,7 @@ const Host = struct {
         const h = self(ctx);
         h.lock();
         defer h.unlock();
+        if (h.peer) |second| cancelFn(second, id);
         const job = h.slot orelse return;
         if (job.id != id) return;
         h.cancelled = true;
@@ -208,6 +214,16 @@ const Host = struct {
             .streams = streams,
             .generation_tokens = if (h.running) h.live_frames else 0,
         };
+        if (h.peer) |second| {
+            var other: api.Status = .{};
+            statusFn(second, &other, stream_tokens[streams..]);
+            out.running += other.running;
+            out.waiting += other.waiting;
+            out.streams += other.streams;
+            out.generation_tokens += other.generation_tokens;
+            out.decode_tokens_per_second += other.decode_tokens_per_second;
+            out.prefill_tokens_per_second += other.prefill_tokens_per_second;
+        }
     }
 
     /// The process's CUDA allocation counters (atomics, not a driver query).
@@ -477,6 +493,19 @@ pub fn speechInfo(context: usize, frames: usize) ?api.SpeechInfo {
 
 /// Drama 3 at `checkpoint_dir` with kernels from `kernel_dir`, served on its own worker thread; `close` joins it.
 pub fn open(gpa: Allocator, io: std.Io, checkpoint_dir: []const u8, kernel_dir: []const u8, options: Options) !api.Opened {
+    if (options.parallel != 1 and options.parallel != 2) return error.BadDramaParallelism;
+    const primary = try openLane(gpa, io, checkpoint_dir, kernel_dir, options, null);
+    errdefer close(primary.ctx);
+    if (options.parallel == 2) {
+        const first = Host.self(primary.ctx);
+        const second = try openLane(gpa, io, checkpoint_dir, kernel_dir, options, &first.backbone);
+        first.peer = Host.self(second.ctx);
+        std.log.info("drama: two CUDA streams sharing one backbone weight image", .{});
+    }
+    return primary;
+}
+
+fn openLane(gpa: Allocator, io: std.Io, checkpoint_dir: []const u8, kernel_dir: []const u8, options: Options, owner: ?*const drama.backbone.Model) !api.Opened {
     const speech = speechInfo(options.context, options.max_frames) orelse return error.BadDramaContext;
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
@@ -492,17 +521,22 @@ pub fn open(gpa: Allocator, io: std.Io, checkpoint_dir: []const u8, kernel_dir: 
     errdefer h.ctx.deinit();
     h.stream = try cuda.Stream.init(&h.driver, true);
     errdefer h.stream.deinit();
-    var admission_arena: std.heap.ArenaAllocator = .init(gpa);
-    defer admission_arena.deinit();
-    var admission_problem: []const u8 = "";
-    const plan = try budget.readPool(admission_arena.allocator(), io, &h.ctx, &admission_problem) orelse {
-        std.log.err("Drama memory admission: {s}", .{admission_problem});
-        return error.DramaMemoryAdmission;
+    // The CUDA allocation limit covers both workers in the same process.
+    if (owner == null) {
+        var admission_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer admission_arena.deinit();
+        var admission_problem: []const u8 = "";
+        const plan = try budget.readPool(admission_arena.allocator(), io, &h.ctx, &admission_problem) orelse {
+            std.log.err("Drama memory admission: {s}", .{admission_problem});
+            return error.DramaMemoryAdmission;
+        };
+        const used = cuda.usage(false);
+        const held = used.device + used.host;
+        h.previous_allocation_limit = try cuda.setAllocationLimit(held + plan.room(held));
+    }
+    errdefer if (owner == null) {
+        _ = cuda.setAllocationLimit(h.previous_allocation_limit) catch unreachable;
     };
-    const used = cuda.usage(false);
-    const held = used.device + used.host;
-    h.previous_allocation_limit = try cuda.setAllocationLimit(held + plan.room(held));
-    errdefer _ = cuda.setAllocationLimit(h.previous_allocation_limit) catch unreachable;
 
     const held0 = cuda.usage(false).device;
     // The codec builds its weight image from codec.pth on the CPU; on its own thread that overlaps the backbone and
@@ -513,7 +547,7 @@ pub fn open(gpa: Allocator, io: std.Io, checkpoint_dir: []const u8, kernel_dir: 
         t.join();
         if (codec.model) |*m| m.deinit() else |_| {}
     };
-    h.backbone = try drama.backbone.Model.init(gpa, io, &h.ctx, checkpoint_dir, kernel_dir, .{ .context = options.context, .max_rows = chunk_rows, .expert_mask = options.expert_mask });
+    h.backbone = try drama.backbone.Model.initLane(gpa, io, &h.ctx, checkpoint_dir, kernel_dir, .{ .context = options.context, .max_rows = chunk_rows, .expert_mask = options.expert_mask }, owner);
     errdefer h.backbone.deinit();
     h.tower = try drama.tower.Model.init(gpa, io, &h.ctx, checkpoint_dir, kernel_dir, .{ .context = options.context, .max_rows = chunk_rows });
     errdefer h.tower.deinit();
@@ -544,15 +578,15 @@ pub fn open(gpa: Allocator, io: std.Io, checkpoint_dir: []const u8, kernel_dir: 
     const mask = if (options.expert_mask) |*m| std.fmt.bufPrint(&mask_buf, "; routed experts masked to {d} of {d}", .{ drama.expert_mask.total(m), all }) catch unreachable else "";
     var held_buf: [96]u8 = undefined;
     const held_note = if (h.backbone.w.held) |*x| std.fmt.bufPrint(&held_buf, "; routed experts held {d} of {d}", .{ x.total(), all }) catch unreachable else "";
-    h.startup = try std.fmt.allocPrint(gpa, "Drama 3 on CUDA sm_{d} device {d} ({s}): models {d:.2} GiB; context {d} tokens, prompts up to {d} tokens in passes of {d} rows, up to {d} frames of {d} samples at {d} Hz{s}{s}; one synthesis at a time{s}{s}{s}", .{
-        capability, options.device, name, @as(f64, @floatFromInt(model_bytes)) / (1 << 30), options.context, speech.max_prompt_tokens, chunk_rows, speech.max_frames, frame_length, sample_rate, held_note, mask, fp4_note, dense_note, if (h.guide) |g| g.describe() else "",
+    h.startup = try std.fmt.allocPrint(gpa, "Drama 3 on CUDA sm_{d} device {d} ({s}): models {d:.2} GiB; context {d} tokens, prompts up to {d} tokens in passes of {d} rows, up to {d} frames of {d} samples at {d} Hz{s}{s}; {d} synthesis lane(s){s}{s}{s}", .{
+        capability, options.device, name, @as(f64, @floatFromInt(model_bytes)) / (1 << 30), options.context, speech.max_prompt_tokens, chunk_rows, speech.max_frames, frame_length, sample_rate, held_note, mask, options.parallel, fp4_note, dense_note, if (h.guide) |g| g.describe() else "",
     });
     errdefer gpa.free(h.startup);
     h.info_ = .{
         .name = "drama-3",
         .text_generation = false,
         .speech = speech,
-        .lanes = 1,
+        .lanes = if (owner == null) options.parallel else 1,
         .context_window = @intCast(options.context),
         .thinking_budget = false,
         .plain_only = true,
@@ -573,15 +607,20 @@ fn close(ctx: *anyopaque) void {
     h.thread = null;
     h.ctx.makeCurrent() catch {}; // the closing thread frees device memory
     h.stream.synchronize() catch {};
+    // Stop and destroy the borrower before releasing any shared storage.
+    if (h.peer) |second| close(second);
+    const owns_weights = h.backbone.owns_weights;
     h.codec.deinit();
     h.tower.deinit();
     if (h.guide) |g| g.destroy(h.gpa);
     h.backbone.deinit();
     h.stream.deinit();
-    _ = cuda.setAllocationLimit(h.previous_allocation_limit) catch |e| blk: {
-        std.log.err("Drama memory budget restore: {s}", .{@errorName(e)});
-        break :blk null;
-    };
+    if (owns_weights) {
+        _ = cuda.setAllocationLimit(h.previous_allocation_limit) catch |e| blk: {
+            std.log.err("Drama memory budget restore: {s}", .{@errorName(e)});
+            break :blk null;
+        };
+    }
     h.ctx.deinit();
     h.driver.close();
     h.gpa.free(h.startup);
@@ -629,4 +668,46 @@ test "admission holds a request to the advertised frame limit, with pcm and code
     r = ok;
     r.max_frames = default_max_frames;
     try std.testing.expect(h.valid(&r));
+}
+
+test "a second speech lane admits one peer and cancels by request id" {
+    const hosts = try std.testing.allocator.alloc(Host, 2);
+    defer std.testing.allocator.free(hosts);
+    for (hosts) |*h| h.* = .{ .gpa = std.testing.allocator, .io = std.testing.io, .context = 8192, .info_ = .{ .speech = speechInfo(8192, 1).? }, .semantic_start = 248099, .semantic_end = 252194 };
+    const first = &hosts[0];
+    const second = &hosts[1];
+    const sink: api.Sink = .{ .ctx = first, .event = struct {
+        fn event(_: *anyopaque, _: api.Id, _: *const api.Event) void {
+            unreachable;
+        }
+    }.event };
+    var pcm: [frame_length]f32 = undefined;
+    var result: api.SpeechResult = .{};
+    const request: api.SpeechRequest = .{ .prompt = &.{1}, .pcm = &pcm, .result = &result, .seed = 0, .max_frames = 1 };
+    try Host.submitSpeechFn(first, 1, &request, sink);
+    try std.testing.expectError(error.Busy, Host.submitSpeechFn(first, 2, &request, sink));
+    first.peer = second;
+    try Host.submitSpeechFn(first, 2, &request, sink);
+    try std.testing.expectError(error.Busy, Host.submitSpeechFn(first, 3, &request, sink));
+    var status: api.Status = .{};
+    Host.statusFn(first, &status, &.{});
+    try std.testing.expectEqual(2, status.waiting);
+    first.running = true;
+    second.running = true;
+    first.live_frames = 3;
+    second.live_frames = 7;
+    var tokens: [2]u32 = undefined;
+    Host.statusFn(first, &status, &tokens);
+    try std.testing.expectEqual(2, status.running);
+    try std.testing.expectEqual(10, status.generation_tokens);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, &tokens);
+    Host.statusFn(first, &status, tokens[0..1]);
+    try std.testing.expectEqual(1, status.streams);
+    Host.cancelFn(first, 2);
+    try std.testing.expect(second.cancelled and !first.cancelled);
+    second.slot = null;
+    second.running = false;
+    try Host.submitSpeechFn(first, 3, &request, sink);
+    Host.cancelFn(first, 1);
+    try std.testing.expect(first.cancelled and !second.cancelled);
 }
