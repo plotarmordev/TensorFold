@@ -34,6 +34,12 @@ For the 5,900-expert checkpoint, download `plotarmordev/drama-3-NVFP4-Pruned-590
 
 Serve either model with guidance γ 1.5 and batched guidance (`--cfg-gamma 1.5 --cfg-batched`, see [Guidance](drama-voices.md#guidance)): that is how both were measured. The startup log includes `routed experts NVFP4 in 40 of 40 layers` and `routed experts held N of 10240`, 7369 or 5900.
 
+## Concurrent synthesis
+
+CUDA serves one speech request at a time by default. Append `--parallel 2` to the serve command for two simultaneous requests on the same GPU. Each worker uses a separate CUDA stream and owns its sequence state, guidance, codebook tower and codec. They share the read-only backbone weights. Leave memory for both workers and measure first audio and completion time with your own prompts.
+
+When both workers are busy the server returns HTTP 503. Releasing one stream leaves its peer running. Use `--parallel 1` for the default memory footprint. Other lane counts and tensor parallelism are unsupported for Drama.
+
 ## Request
 
 ```sh

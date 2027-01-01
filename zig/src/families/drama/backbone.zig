@@ -153,6 +153,7 @@ pub const Model = struct {
     options: Options,
     k: kernels.Kernels,
     w: weights.Weights,
+    owns_weights: bool = true,
     scratch_buf: cuda.DeviceBuffer,
     hidden_buf: cuda.DeviceBuffer, // bf16 [max_rows][H]
     logits_buf: cuda.DeviceBuffer, // f32 [4097], the last row's semantic logits
@@ -164,21 +165,28 @@ pub const Model = struct {
     seq: Sequence, // the Model's own sequence: run, runTraced, reset and replayOperator use it
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, ctx: *cuda.Context, checkpoint_dir: []const u8, kernel_dir: []const u8, options: Options) !Model {
+        return initLane(gpa, io, ctx, checkpoint_dir, kernel_dir, options, null);
+    }
+
+    /// The peer owns its execution state and borrows only the immutable weight image.
+    pub fn initLane(gpa: std.mem.Allocator, io: std.Io, ctx: *cuda.Context, checkpoint_dir: []const u8, kernel_dir: []const u8, options: Options, owner: ?*const Model) !Model {
         if (options.max_rows == 0 or options.context == 0 or options.context > 262144) return error.BadDramaOptions;
         if (try ctx.capability() < 89) return error.DramaNeedsFp8Mma; // the experts' e4m3 mma is sm_89+
         const d = ctx.d;
         const c = try config.Config.read(gpa, io, checkpoint_dir);
         var k = try kernels.Kernels.load(gpa, io, d, kernel_dir);
         errdefer k.unload();
-        var w = blk: {
+        var w = if (owner) |parent| parent.w else blk: {
             var stream = try cuda.Stream.init(d, true);
             defer stream.deinit();
             break :blk try weights.load(gpa, io, d, stream, checkpoint_dir, c);
         };
-        errdefer w.deinit();
+        errdefer if (owner == null) w.deinit();
         if (w.nvfp4Layers() > 0) try k.loadFp4(d, @intCast(try ctx.attribute(.multiprocessor_count)));
         if (w.denseFp8().layers > 0) try k.loadLane(d, try ctx.capability() / 10);
-        return assemble(gpa, d, k, w, c, options);
+        var model = try assemble(gpa, d, k, w, c, options);
+        model.owns_weights = owner == null;
+        return model;
     }
 
     /// Internal test seam, init minus its checks: valid options and config, format kernels loaded, weights outlive it.
@@ -238,7 +246,7 @@ pub const Model = struct {
         self.hidden_buf.free();
         self.seq.free();
         self.scratch_buf.free();
-        self.w.deinit();
+        if (self.owns_weights) self.w.deinit();
         self.k.unload();
         self.* = undefined;
     }
